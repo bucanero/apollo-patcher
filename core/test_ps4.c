@@ -5,7 +5,8 @@
  *   test_ps4                      run every self-contained check
  *   test_ps4 --corpus DIR KEYS    walk a tree of real image/.bin pairs with a
  *                                 real key file: open, verify, rebuild
- *                                 unchanged, patch the largest file and read
+ *                                 unchanged, extract to a folder and repack
+ *                                 it unchanged, patch the largest file and read
  *                                 it back, and patch-and-revert it, requiring
  *                                 the input byte for byte
  *   test_ps4 --list IMAGE KEYS    what one real save holds
@@ -267,6 +268,34 @@ static void drop_tree(void)
     }
 }
 
+/* Remove a directory tree this test wrote. Only ever pointed at its own. */
+static void rm_tree(const char *dir)
+{
+    DIR *d = opendir(dir);
+    struct dirent *e;
+    char path[2048];
+    struct stat st;
+    if (!d) return;
+    while ((e = readdir(d)) != NULL) {
+        if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
+        snprintf(path, sizeof path, "%s/%s", dir, e->d_name);
+        if (stat(path, &st) == 0 && S_ISDIR(st.st_mode)) rm_tree(path);
+        else remove(path);
+    }
+    closedir(d);
+    remove(dir);
+}
+
+static int file_equals(const char *path, const uint8_t *want, size_t want_len)
+{
+    uint8_t *got = NULL;
+    size_t got_len = 0;
+    int same = read_all(path, &got, &got_len) && got_len == want_len &&
+               (want_len == 0 || memcmp(got, want, want_len) == 0);
+    free(got);
+    return same;
+}
+
 /* sdtool's create, as its own "create" command does it. */
 static int make_container(const keyset_t *ks, int key_ver, uint64_t blocks,
                           uint8_t **image, size_t *image_len, uint8_t sealed[0x60])
@@ -421,6 +450,67 @@ static void check_container(const char *keytext, int key_ver)
     }
     apfs_free(out);
     free(cur);
+
+    /* The whole save through a folder: out, back unchanged, then edited. */
+    {
+        char dir[600], path[1200];
+        apfs_repack_stats_t st;
+        snprintf(dir, sizeof dir, "%s.out", g_tmp);
+        a = NULL;
+        out = NULL;
+        apfs_open(k, img, len, sealed, sizeof sealed, 0, &a);
+        CHECK_RC("every file extracts to a folder", apfs_extract_dir(a, dir), APFS_OK);
+        int all = 1;
+        for (int i = 0; i < NFILES; i++) {
+            snprintf(path, sizeof path, "%s/%s", dir, g_files[i].path);
+            all &= file_equals(path, g_files[i].data, g_files[i].len);
+        }
+        CHECK("...each as written, subfolders and sce_sys/ included", all);
+        CHECK_RC("repacking the folder unchanged works", apfs_repack_dir(a, dir, &st), APFS_OK);
+        CHECK("...finding every file unchanged", st.updated == 0 && st.added == 0 &&
+                                                 st.unchanged == (unsigned)NFILES);
+        CHECK("...and rebuilds the same image, byte for byte",
+              apfs_build(a, &out, &out_len) == APFS_OK && out_len == len && memcmp(out, img, len) == 0);
+        apfs_free(out);
+        apfs_close(a);
+
+        /* Edit one file in the folder, grow it, add a new one, and delete
+         * another -- which must be KEPT in the save. */
+        uint8_t *bigger = malloc(1800000), extra[333];
+        fill(bigger, 1800000);
+        fill(extra, sizeof extra);
+        snprintf(path, sizeof path, "%s/SAVE.DAT", dir);
+        write_file(path, bigger, 1800000);
+        snprintf(path, sizeof path, "%s/slots/NEW.BIN", dir);
+        write_file(path, extra, sizeof extra);
+        snprintf(path, sizeof path, "%s/slots/slot1.bin", dir);
+        remove(path);
+
+        a = NULL;
+        out = NULL;
+        int problems = -1;
+        apfs_open(k, img, len, sealed, sizeof sealed, 0, &a);
+        CHECK_RC("an edited folder repacks", apfs_repack_dir(a, dir, &st), APFS_OK);
+        CHECK("...one file updated, one added, the rest unchanged",
+              st.updated == 1 && st.added == 1 && st.unchanged == (unsigned)NFILES - 2);
+        CHECK("...and the save's list shows the new file", apfs_find(a, "slots/NEW.BIN") >= 0);
+        int built = apfs_build(a, &out, &out_len) == APFS_OK;
+        apfs_close(a);
+        CHECK("...and rebuilds", built);
+        if (built) {
+            CHECK("...reading back the edited file",
+                  contents_match(k, out, out_len, sealed, "SAVE.DAT", bigger, 1800000, &problems));
+            CHECK("...which the verifier finds sound", problems == 0);
+            CHECK("...and the added one",
+                  contents_match(k, out, out_len, sealed, "slots/NEW.BIN", extra, sizeof extra, NULL));
+            CHECK("...while one missing from the folder is kept, not deleted",
+                  contents_match(k, out, out_len, sealed, "slots/slot1.bin",
+                                 g_files[4].data, g_files[4].len, NULL));
+        }
+        apfs_free(out);
+        free(bigger);
+        rm_tree(dir);
+    }
 
     /* A file that will not fit. 200 blocks of 32 KB is 6.25 MB in all. */
     {
@@ -578,7 +668,7 @@ static apfs_keys_t *load_keys(const char *path)
 }
 
 typedef struct {
-    int pairs, opened, verified, arrived_damaged, rebuilt, patched, restored, failed;
+    int pairs, opened, verified, arrived_damaged, rebuilt, foldered, patched, restored, failed;
 } corpus_t;
 
 static void corpus_one(const apfs_keys_t *k, const char *image_path, const char *sealed_path, corpus_t *c)
@@ -618,6 +708,28 @@ static void corpus_one(const apfs_keys_t *k, const char *image_path, const char 
     c->rebuilt++;
     apfs_free(out);
     out = NULL;
+
+    /* Out to a folder and back, unchanged: the original image. */
+    {
+        char dir[] = "apollo_ps4_corpus.tmp";
+        apfs_repack_stats_t st;
+        apfs_t *b = NULL;
+        int same = apfs_open(k, img, len, sealed, sealed_len, 0, &b) == APFS_OK &&
+                   apfs_extract_dir(b, dir) == APFS_OK &&
+                   apfs_repack_dir(b, dir, &st) == APFS_OK && st.updated == 0 && st.added == 0 &&
+                   apfs_build(b, &out, &out_len) == APFS_OK &&
+                   out_len == len && memcmp(out, img, len) == 0;
+        apfs_close(b);
+        apfs_free(out);
+        out = NULL;
+        rm_tree(dir);
+        if (!same) {
+            printf("  %s: extracting to a folder and repacking it unchanged is not byte-identical\n",
+                   image_path);
+            goto done;
+        }
+        c->foldered++;
+    }
 
     /* The largest file outside sce_sys: the one a patch addresses. */
     int pick = -1;
@@ -731,9 +843,10 @@ static int run_corpus(const char *dir, const char *keys_path)
     apfs_keys_free(k);
     printf("%d save(s): %d opened, %d verified (%d arrived with problems), "
            "%d rebuilt unchanged byte for byte,\n"
+           "%d extracted to a folder and repacked unchanged byte for byte,\n"
            "%d patched and read back, %d patched and reverted to the original byte for byte; "
            "%d failed\n",
-           c.pairs, c.opened, c.verified, c.arrived_damaged, c.rebuilt, c.patched, c.restored,
+           c.pairs, c.opened, c.verified, c.arrived_damaged, c.rebuilt, c.foldered, c.patched, c.restored,
            c.failed);
     return c.failed || !c.pairs ? 1 : 0;
 }

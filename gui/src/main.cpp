@@ -4731,6 +4731,8 @@ static bool g_pending_save_patch = false;
 static bool g_pending_psp_key = false;
 static bool g_pending_saves_root = false;
 static bool g_pending_ps4_keys = false;
+static bool g_pending_ps4_decrypt_all = false;   // ...and the folder to write into
+static bool g_pending_ps4_encrypt_dir = false;   // ...and the folder to read from
 static void do_open_patch()    { g_pending_open = true; }
 static void do_choose_target() { g_pending_target = true; }
 static void do_save_patch()    { g_pending_save_patch = true; }
@@ -4787,6 +4789,136 @@ static void save_patch_file(const std::string& path) {
     }
 }
 
+// ---- a PS4 image, whole, through a folder ------------------------------------
+//
+// The per-file flow above is what patching wants. These two are for the other
+// case: a decrypted save to look through or edit by hand -- or to patch as an
+// ordinary decrypted PS4 save, which the app already knows how to do -- and
+// then putting the whole folder back. They are sdtool's own decrypt and
+// encrypt commands, so a folder written by one is exactly what the other
+// reads, and a folder put back with no edits rebuilds the original image.
+
+// "CUSA00044_Slot00": the slot alone says nothing once it is out of its
+// title's folder, and every game has a SAVEDATA00.
+static std::string pfs_folder_name(const SaveEntry& save) {
+    std::string name = save.title_id.empty() ? save.dir_name : save.title_id + "_" + save.dir_name;
+    for (char& c : name)
+        if (c == '/' || c == '\\' || c == ':') c = '_';
+    return name;
+}
+
+static bool pfs_decrypt_all(const std::string& parent, std::string& made) {
+    const SaveEntry& save = g_app.save;
+    std::error_code ec;
+    const fs::path dest = fs::path(parent) / pfs_folder_name(save);
+
+    // Never into a folder that has something in it: this writes every file of
+    // the save, and a previous decrypt somebody has since edited by hand is
+    // exactly what would be overwritten.
+    if (fs::exists(dest, ec) && !fs::is_empty(dest, ec)) {
+        g_app.append_log(("[!] PS4: " + dest.string() + " already exists and is not empty - "
+                          "choose another folder, or move that one out of the way").c_str());
+        return false;
+    }
+
+    apfs_t* a = nullptr;
+    std::string why;
+    if (!pfs_load(save.path, save.pfs_sealed, APFS_OPEN_LAZY, ps4_keys(), &a, why)) {
+        g_app.append_log(("[!] PS4: " + save.dir_name + " would not open: " + why).c_str());
+        return false;
+    }
+    const int n = apfs_file_count(a);
+    const int rc = apfs_extract_dir(a, dest.string().c_str());
+    apfs_close(a);
+    if (rc != APFS_OK) {
+        g_app.append_log(("[!] PS4: decrypting to " + dest.string() + " failed: "
+                          + apfs_last_error()).c_str());
+        return false;
+    }
+    made = dest.string();
+    char msg[1024];
+    snprintf(msg, sizeof msg, "PS4: decrypted all %d files of %s into %s", n,
+             base_name(save.path), made.c_str());
+    g_app.append_log(msg);
+    return true;
+}
+
+static bool pfs_encrypt_from(const std::string& dir, apfs_repack_stats_t& st) {
+    const SaveEntry& save = g_app.save;
+    std::error_code ec;
+    memset(&st, 0, sizeof st);
+
+    apfs_t* a = nullptr;
+    std::string why;
+    if (!pfs_load(save.path, save.pfs_sealed, 0, ps4_keys(), &a, why)) {
+        g_app.append_log(("[!] PS4: " + save.dir_name + " would not open: " + why).c_str());
+        return false;
+    }
+
+    // The folder has to be THIS save's. Files only in the folder are added,
+    // so the wrong one -- another game's decrypted save, a home directory --
+    // would quietly fill the image with somebody else's files. One file of
+    // the save's own, by the same path, is the least that says it belongs.
+    bool ours = false;
+    for (int i = 0; i < apfs_file_count(a) && !ours; i++) {
+        apfs_file_t f;
+        if (apfs_file_at(a, i, &f) == APFS_OK)
+            ours = fs::is_regular_file(fs::path(dir) / fs::path(f.path), ec);
+    }
+    if (!ours) {
+        g_app.append_log(("[!] PS4: " + dir + " holds none of " + save.dir_name + "'s files, so "
+                          "it is not this save's folder - nothing was written").c_str());
+        apfs_close(a);
+        return false;
+    }
+
+    uint8_t* out = nullptr;
+    size_t out_len = 0;
+    int rc = apfs_repack_dir(a, dir.c_str(), &st);
+    if (rc == APFS_OK) rc = apfs_build(a, &out, &out_len);
+    if (rc != APFS_OK) {
+        g_app.append_log(("[!] PS4: re-encrypting from " + dir + " failed: "
+                          + apfs_last_error()).c_str());
+        apfs_close(a);
+        return false;
+    }
+    apfs_close(a);
+
+    if (g_app.backup && backup_file(save.path))
+        g_app.append_log(("Backup written: " + save.path + ".bak").c_str());
+    const bool wrote = replace_whole_file(save.path, out, out_len);
+    apfs_free(out);
+    if (!wrote) {
+        g_app.append_log(("[!] PS4: could not replace " + save.path).c_str());
+        return false;
+    }
+
+    char msg[1024];
+    snprintf(msg, sizeof msg, "PS4: %s re-encrypted from %s - %u file(s) updated, %u added, "
+                              "%u unchanged (sealed key unchanged)",
+             base_name(save.path), dir.c_str(), st.updated, st.added, st.unchanged);
+    g_app.append_log(msg);
+
+    // What the save holds now: sizes, files that were added, param.sfo's
+    // name and account. Both copies, as note_pfs_rebuilt() does -- and the
+    // file open on the patcher screen is lifted out again, since its scratch
+    // copy is the old contents.
+    SaveEntry now = save;
+    if (pfs_fill(now, ps4_keys(), why)) {
+        now.patch_index = save.patch_index;
+        now.patch_name  = save.patch_name;
+        if (now.name.empty()) now.name = save.name;
+        const std::string inner = g_app.ps4pfs.found ? g_app.ps4pfs.inner : std::string();
+        g_app.save = now;
+        for (SaveEntry& e : g_sb.saves)
+            if (e.path == now.path) { e.files = now.files; e.file_sizes = now.file_sizes;
+                                      e.account = now.account; break; }
+        for (size_t i = 0; i < now.files.size(); i++)
+            if (!inner.empty() && now.files[i] == inner) { adopt_save_file(g_app.save, int(i)); break; }
+    }
+    return true;
+}
+
 static void process_pending_dialogs() {
     if (g_pending_open) {
         g_pending_open = false;
@@ -4822,6 +4954,36 @@ static void process_pending_dialogs() {
                 g_app.append_log((std::string("[!] PSP key file: ") + apsp_strerror(rc)
                                   + " (expected SGKeyDumper's 16 bytes or SGDeemer's 1536)").c_str());
             }
+        }
+    }
+    if (g_pending_ps4_decrypt_all) {
+        g_pending_ps4_decrypt_all = false;
+        std::string p = pfd::select_folder("Decrypt the whole save into a folder inside...",
+                                           dir_of(g_app.save.path)).result();
+        std::string made;
+        if (!p.empty()) {
+            const bool ok = pfs_decrypt_all(p, made);
+            report_action("Decrypt all to folder", ok,
+                          ("Every file of the save was decrypted into\n" + made + "\n\n"
+                           "Edit them there - or open that folder in Apollo, which sees it as "
+                           "an ordinary decrypted PS4 save - then use \"Re-encrypt from "
+                           "folder\" to put it back.").c_str());
+        }
+    }
+    if (g_pending_ps4_encrypt_dir) {
+        g_pending_ps4_encrypt_dir = false;
+        std::string p = pfd::select_folder("Re-encrypt the save from this folder",
+                                           dir_of(g_app.save.path)).result();
+        apfs_repack_stats_t st;
+        if (!p.empty()) {
+            const bool ok = pfs_encrypt_from(p, st);
+            char done[512];
+            snprintf(done, sizeof done,
+                     "The save was rebuilt from the folder, re-signed and re-encrypted.\n"
+                     "%u file(s) updated, %u added, %u unchanged. Files missing from the\n"
+                     "folder were kept as they were. The sealed key did not change.",
+                     st.updated, st.added, st.unchanged);
+            report_action("Re-encrypt from folder", ok, done);
         }
     }
     if (g_pending_ps4_keys) {
@@ -5967,6 +6129,27 @@ static void draw_ps4_section() {
         ImGui::Spacing();
         return;
     }
+
+    // The whole save, through a folder. Offered whenever there are keys,
+    // whether or not a file has been opened: a save of nothing but sce_sys/
+    // has no file to open and can still be looked through.
+    if (ImGui::Button("Decrypt all to folder...##ps4")) g_pending_ps4_decrypt_all = true;
+    if (ImGui::IsItemHovered())
+        ImGui::SetTooltip("Write every file of the save, sce_sys/ included, into a new\n"
+                          "folder named after it. Apollo opens that folder as an ordinary\n"
+                          "decrypted PS4 save.");
+    ImGui::SameLine();
+    const bool blocked = g_app.ps4pfs.found && !g_app.ps4pfs.can_write.empty();
+    ImGui::BeginDisabled(blocked);
+    if (ImGui::Button("Re-encrypt from folder...##ps4")) g_pending_ps4_encrypt_dir = true;
+    if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+        ImGui::SetTooltip("Rebuild the save from a folder of its files - one \"Decrypt all\"\n"
+                          "wrote, edited or patched since. Changed files are rewritten, new\n"
+                          "ones added; files missing from the folder are kept. The image is\n"
+                          "re-signed and re-encrypted, and the sealed key stays valid.%s",
+                          g_app.backup ? "\nThe image is backed up to .bak first." : "");
+    ImGui::EndDisabled();
+
     if (!g_app.ps4pfs.found) { ImGui::Spacing(); return; }
 
     ImGui::Checkbox("Put the patched file back into the encrypted save after patching##ps4",

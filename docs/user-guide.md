@@ -447,6 +447,19 @@ runs**, with the missing key named, rather than leaving your changes stranded.
   editor, say — without running any codes.
 - **Sign to your account** (in the save header) works on encrypted saves too:
   it rewrites `param.sfo` inside the image.
+- **Decrypt all to folder...** writes every file of the save, `sce_sys/`
+  included, into a new folder named after it (`CUSA00044_Slot00`) inside the
+  folder you choose. It refuses a folder of that name that already has files
+  in it, rather than overwrite edits. Apollo opens the result as an ordinary
+  decrypted PS4 save, so you can patch it there like any other.
+- **Re-encrypt from folder...** puts such a folder back: files that changed
+  are rewritten, files only in the folder are added, and files missing from
+  it are **kept** — a folder holding just the one file you edited is fine. The
+  image is backed up to `.bak` first (if backups are on), then re-signed and
+  re-encrypted; the sealed key stays valid. It refuses a folder holding none
+  of the save's files, which is what picking the wrong one looks like.
+  Re-encrypting a folder nobody edited gives back the original image byte for
+  byte.
 
 ### What it cannot do
 

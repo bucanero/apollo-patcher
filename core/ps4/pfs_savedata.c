@@ -417,6 +417,42 @@ int apfs_build(apfs_t *a, uint8_t **out, size_t *out_len) {
     return pfs_build(&a->pfs, -1, out, out_len) ? APFS_OK : APFS_ERR_FAILED;
 }
 
+/* ---- a whole save at once, through a folder ------------------------------ */
+
+static void forget_files(apfs_t *a) {
+    for (int i = 0; i < a->nfiles; i++) free(a->files[i].path);
+    a->nfiles = 0;
+}
+
+int apfs_extract_dir(apfs_t *a, const char *dir) {
+    if (!a || !dir || !*dir) return APFS_ERR_ARG;
+    hook();
+    return pfs_extract(&a->pfs, dir) ? APFS_OK : APFS_ERR_FAILED;
+}
+
+int apfs_repack_dir(apfs_t *a, const char *dir, apfs_repack_stats_t *stats) {
+    pfs_repack_opts_t opts;
+    pfs_repack_stats_t st;
+
+    if (stats) memset(stats, 0, sizeof *stats);
+    if (!a || !dir || !*dir) return APFS_ERR_ARG;
+    hook();
+    memset(&opts, 0, sizeof opts);   /* never delete: see the header */
+    memset(&st, 0, sizeof st);
+
+    const int ok = pfs_repack(&a->pfs, dir, &opts, &st);
+    /* Files may have been added, and sizes changed: list them again, from
+     * the image, rather than patching the old list up. */
+    forget_files(a);
+    if (!pfs_list_files(&a->pfs, collect, a) && ok) return APFS_ERR_FAILED;
+    if (stats) {
+        stats->updated   = st.updated;
+        stats->unchanged = st.unchanged;
+        stats->added     = st.added;
+    }
+    return ok ? APFS_OK : APFS_ERR_FAILED;
+}
+
 int apfs_verify(apfs_t *a) {
     if (!a) return APFS_ERR_ARG;
     hook();

@@ -216,6 +216,39 @@ int apfs_replace(apfs_t *pfs, const char *path, const uint8_t *data, size_t len)
  */
 int apfs_build(apfs_t *pfs, uint8_t **out, size_t *out_len);
 
+/* ---- a whole save at once, through a folder ------------------------------
+ *
+ * The two calls here are the exception to "no stdio": they go through a
+ * directory on disk, because what they are for -- a decrypted save to edit by
+ * hand, and putting one back -- is a folder. They are sdtool's own decrypt and
+ * encrypt commands, so a folder written by one is exactly what the other
+ * reads. The desktop app uses them; the web page has no folder to give.
+ */
+
+/*
+ * Every file in the save, sce_sys/ included, written under `dir` (created if
+ * needed; files already there are overwritten). PFSC-compressed files are
+ * written as stored. APFS_ERR_FAILED, with the reason, when a file cannot be
+ * written.
+ */
+int apfs_extract_dir(apfs_t *pfs, const char *dir);
+
+/*
+ * Make the save's files match `dir`: every file that differs is rewritten
+ * (taking or returning blocks as its size needs), and files and folders only
+ * in `dir` are added. Files only in the save are KEPT -- a folder holding
+ * just the one file somebody edited is a valid input. Nothing reaches the
+ * caller until apfs_build(), and the file list is up to date afterwards.
+ *
+ * The counts say what happened; `unchanged` files are left byte for byte, so
+ * extracting and repacking with no edits rebuilds the original image.
+ */
+typedef struct {
+    unsigned updated, unchanged, added;
+} apfs_repack_stats_t;
+
+int apfs_repack_dir(apfs_t *pfs, const char *dir, apfs_repack_stats_t *stats);
+
 /*
  * Every check sdtool can make: header, auth code, signatures, every block's
  * HMAC, allocation. The number of problems found (0 = sound), or an APFS_ERR_.

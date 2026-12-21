@@ -18,7 +18,9 @@ This file follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   key left valid. **Sign to your account** works on them too. Needs the PS4's
   own keys, which do not ship: Settings ▸ PS4 ▸ Key file takes one in
   pkg_pfs_tool's `config.ini` format. Without one, encrypted saves are still
-  listed, and the patcher screen says what is missing. The format work is
+  listed, and the patcher screen says what is missing. **Decrypt all to
+  folder** and **Re-encrypt from folder** take the whole save out as an
+  ordinary decrypted PS4 save, and put it back. The format work is
   [sdtool](https://github.com/bucanero/pfs-sdtool)'s, vendored in `core/ps4/`.
 - **The same on the web page**: a PS4 panel beside the PSP and PS3 ones takes
   the key file, the image and its sealed key, lists the files inside, and

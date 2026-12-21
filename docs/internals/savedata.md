@@ -310,6 +310,7 @@ build cover versions 1, 3 and 9:
 | pass sdtool's verifier as they arrived | 26 — the other carries a stale auth code from whatever tool last touched it, which sdtool's own `verify` reports too |
 | rebuild unchanged, byte for byte | 27 |
 | patch the largest file, rebuild, reopen, read back, verify | 27 |
+| extract to a folder and repack it unchanged, byte for byte | 27 |
 | patch and revert in one session, byte for byte | 27 |
 
 `--patch` then runs the desktop app's whole chain with the real engine: the
@@ -333,6 +334,18 @@ From there it is the `.PSV`'s flow. Choosing a file extracts it to a scratch
 folder under the cache, one per image; Apply backs up the image, runs the
 codes, and puts the file back. **Sign to your account** rewrites `param.sfo`
 inside the image the same way.
+
+Two whole-save actions go through a folder instead: **Decrypt all to folder**
+and **Re-encrypt from folder**, which are sdtool's own `decrypt` and `encrypt`
+commands behind `apfs_extract_dir()` and `apfs_repack_dir()` — the one place
+the facade touches the filesystem, because a folder is what they are for. A
+folder written by one is exactly what the other reads; the decrypted folder is
+also an ordinary decrypted PS4 save to the app, so it can be patched there and
+put back whole. Re-encrypting never deletes: files missing from the folder are
+kept, so the folder can hold only what was edited. Two guards: decrypting
+refuses a destination that already has files in it, and re-encrypting refuses
+a folder holding none of the save's own files, since files only in the folder
+are added and the wrong folder would fill the image with them.
 
 ### In the web front-end
 
