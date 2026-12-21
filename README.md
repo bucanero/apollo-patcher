@@ -9,7 +9,7 @@ drive the same `libapollo` engine the console apps use.
 | Front-end | What it is |
 |-----------|------------|
 | [`gui/`](#desktop-gui) | Native desktop app (Dear ImGui + GLFW) for Windows, macOS and Linux — **opens on your saves**: point it at a folder, pick a game by name, patch it. The patch database is bundled offline |
-| [`web/`](web/README.md) | The engine compiled to WebAssembly, running in a browser tab — the patcher, with the patch database searchable in-page and **PSP and PS3 savedata panels** for the consoles' own encryption, plus a **tools page** offering one decrypt / re-encrypt pair per game |
+| [`web/`](web/README.md) | The engine compiled to WebAssembly, running in a browser tab — the patcher, with the patch database searchable in-page and **PSP, PS3 and PS4 savedata panels** for the consoles' own encryption (the PS4's with a key file you bring), plus a **tools page** offering one decrypt / re-encrypt pair per game |
 
 The command-line tools (`patcher`, `dumper`) and the engine itself live in
 [apollo-lib](https://github.com/bucanero/apollo-lib).
@@ -39,7 +39,7 @@ Six consoles, with almost nothing in common between them:
 | **PS2** | memory-card files, inside a `.PSV` | none | a textured 3D model |
 | **PSP** | a folder with `PARAM.SFO` | encrypted, per-title key | `ICON0.PNG` |
 | **PS3** | a folder with `PARAM.SFO` | encrypted, per-file key in `PARAM.PFD` | `ICON0.PNG` |
-| **PS4** | a folder with `sce_sys/param.sfo` | none — already decrypted | `sce_sys/icon0.png` |
+| **PS4** | a folder with `sce_sys/param.sfo`, or an encrypted image + sealed key | none once decrypted; the image is XTS-encrypted and signed throughout | `sce_sys/icon0.png` |
 | **Vita** | a folder with `sce_sys/param.sfo` | none | `sce_sys/icon0.png` |
 
 Two of those rows are the interesting ones. **PSP and PS3 saves are encrypted
@@ -49,7 +49,10 @@ layer, so the wrapper has to come off first. **PS1 and PS2 saves are not files
 at all** — those consoles kept saves in memory-card blocks, so a save only
 reaches a computer inside a signed `.PSV` container — the PS3's export
 format, also written by [apollo-ps2](https://github.com/bucanero/apollo-ps2)
-and [ps2vmc-tool](https://github.com/bucanero/ps2vmc-tool).
+and [ps2vmc-tool](https://github.com/bucanero/ps2vmc-tool). **A PS4 save
+copied to USB is both at once**: a whole filesystem image, encrypted and
+signed block by block, with the files a patch addresses inside it. That one
+needs the console's own keys, which the person supplies — none ship here.
 
 Both problems live under `core/`, reworked into buffer APIs with no stdio
 because there is no filesystem in a browser tab, and both parse their metadata
@@ -90,6 +93,8 @@ core/     apollo_ctrl.[ch] — stdio-free engine facade, shared by both front-en
                              any patch; vendored from apollo-psp
           ps3/             — the PS3's, the same layer one console up; derived
                              from pfdtool
+          ps4/             — the PS4's encrypted save image (+ its .bin):
+                             sdtool, vendored, behind pfs_savedata.h
           ps2/             — the PS2's 3D save icon: a textured model and a
                              software rasteriser for it, ported from apollo-ps4
           test_psp.c       — the PSP's known-answer vectors, from that upstream
@@ -99,6 +104,8 @@ core/     apollo_ctrl.[ch] — stdio-free engine facade, shared by both front-en
                              and the per-console identification over it
           test_psv.c       — the .PSV container: bounds, and --corpus/--patch
                              modes that re-sign, rebuild and patch real ones
+          test_ps4.c       — the PS4 image: throwaway keys and containers,
+                             plus --corpus/--patch modes for real saves
 docs/     user-guide.md    — using the desktop app
           internals/       — how and why the above works the way it does
 gui/      src/main.cpp     — Dear ImGui desktop app (file pickers, save list,
@@ -183,6 +190,10 @@ Targets:
   identification over it: which console wrote a save and for which game
 - `apollo_psv_test` — the `.PSV` container: bounds, signatures, and
   `--corpus`/`--patch` modes over a folder of real ones
+- `apollo_ps4_test` — the PS4's encrypted save image. Needs no keys or saves:
+  it makes throwaway keys and builds containers with them. `--corpus DIR KEYS`
+  walks real image/`.bin` pairs with a real key file, and `--patch` runs the
+  app's whole extract / apply / put back / re-sign chain on one
 - `-DAPOLLO_FONT_FILE=...` ship a different font from the one vendored at
   `gui/assets/fonts/`. See [docs/internals/text.md](docs/internals/text.md)
 - `-DAPOLLO_BUILD_GUI=OFF` builds only the engine + headless tests (no GL needed)

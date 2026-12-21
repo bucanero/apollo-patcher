@@ -25,6 +25,8 @@
 #include "psp_savedata.h"
 #include "pfd_savedata.h"
 #include "kirk_engine.h"      /* KIRK_HOST_FUSE_ID, the Fuse ID default */
+#include "sfo.h"
+#include "ps4/pfs_savedata.h" /* the PS4's encrypted save image (sdtool) */
 
 static apctl_session_t *g_session = NULL;
 
@@ -1067,5 +1069,250 @@ int apw_ps3_rebind(char *pfd, int pfd_len, const char *sfo, int sfo_len,
                           (const unsigned char *)sfo, (size_t)sfo_len, NULL);
     apfd_set_console(&saved);
 
+    return rc;
+}
+
+
+/* ---------------------------------------------------------------------------
+ * The PS4's encrypted save image
+ *
+ * SAVEDATA00 and the sealed key SAVEDATA00.bin, as the system menu exports
+ * them to USB (sdimg_SAVEDATA00 when taken off the hard drive instead) -- see
+ * core/ps4/pfs_savedata.h. Unlike the two layers above this one is
+ * a SESSION: the image is opened once and stays open here, so listing it,
+ * reading three files out of it and putting two back costs one copy of a
+ * possibly large image into the heap rather than one per call. Replacements
+ * accumulate in the open image and apw_ps4_build() hands back the result.
+ *
+ * The keys live here too, and only here: parsed out of the text the page was
+ * given, kept in this worker's heap for as long as the tab is open, and never
+ * handed back. The page keeps no copy of the file.
+ * ------------------------------------------------------------------------- */
+
+static apfs_keys_t *g_ps4_keys = NULL;
+static apfs_t      *g_ps4 = NULL;
+static char         g_ps4_need_write[256];   /* keys writing back lacks */
+static char         g_ps4_err[640];
+/* A reason of this file's own, for the failures sdtool did not report. */
+static const char  *g_ps4_why = NULL;
+
+static void ps4_log(int level, const char *msg)
+{
+    char line[1100];
+    while (*msg == ' ') msg++;
+    snprintf(line, sizeof line, "%s%s", level >= 3 ? "[!] PS4: " : level == 2 ? "PS4 (warning): " : "PS4: ", msg);
+    log_sink(NULL, line);
+}
+
+/* A result code, with sdtool's own words for it when there are any. */
+EMSCRIPTEN_KEEPALIVE
+const char *apw_ps4_error(int rc)
+{
+    const char *why = g_ps4_why ? g_ps4_why
+                    : rc == APFS_ERR_ARG ? NULL : apfs_last_error();
+    g_ps4_why = NULL;
+    if (why && *why)
+        snprintf(g_ps4_err, sizeof g_ps4_err, "%s", why);
+    else
+        snprintf(g_ps4_err, sizeof g_ps4_err, "%s", apfs_strerror(rc));
+    return g_ps4_err;
+}
+
+/* Parse a key file, replacing any keys given before. Nothing is kept on
+ * failure, so a wrong file cannot half-replace a working set. */
+EMSCRIPTEN_KEEPALIVE
+int apw_ps4_keys(const char *text, int len)
+{
+    apfs_keys_t *k = NULL;
+    int rc;
+
+    apfs_set_log(ps4_log);
+    if (!text || len < 0) return APFS_ERR_ARG;
+    rc = apfs_keys_parse(text, (size_t)len, &k);
+    if (rc != APFS_OK) return rc;
+    apfs_keys_free(g_ps4_keys);
+    g_ps4_keys = k;
+    return APFS_OK;
+}
+
+/* {"count":33,"what":"sealed key revisions 1-10, ..."} or {"count":0} */
+EMSCRIPTEN_KEEPALIVE
+const char *apw_ps4_keys_json(void)
+{
+    sbuf_t b = {0};
+    char what[256];
+
+    if (!g_ps4_keys) { sb_puts(&b, "{\"count\":0}"); return publish(&b); }
+    apfs_keys_describe(g_ps4_keys, what, sizeof what);
+    sb_printf(&b, "{\"count\":%d,\"what\":", apfs_keys_count(g_ps4_keys));
+    sb_json_str(&b, what);
+    sb_puts(&b, "}");
+    return publish(&b);
+}
+
+EMSCRIPTEN_KEEPALIVE
+void apw_ps4_close(void)
+{
+    apfs_close(g_ps4);
+    g_ps4 = NULL;
+    g_ps4_need_write[0] = '\0';
+}
+
+/*
+ * Open an image with its sealed key, closing whatever was open. Lazy: the
+ * blocks are decrypted as they are read, and a build decrypts the rest.
+ */
+EMSCRIPTEN_KEEPALIVE
+int apw_ps4_open(const char *img, int img_len, const char *sealed, int sealed_len)
+{
+    int rc;
+
+    apfs_set_log(ps4_log);
+    apw_ps4_close();
+    if (!img || img_len <= 0 || !sealed || sealed_len <= 0) return APFS_ERR_ARG;
+    if (!g_ps4_keys) return APFS_ERR_KEYS;
+
+    rc = apfs_open(g_ps4_keys, (const uint8_t *)img, (size_t)img_len,
+                   (const uint8_t *)sealed, (size_t)sealed_len, APFS_OPEN_LAZY, &g_ps4);
+    if (rc != APFS_OK) return rc;
+
+    /* Writing back takes keys reading does not. Asked now, so the page can
+     * say so before anybody patches a file that could not then go back. */
+    apfs_need_keys(g_ps4_keys, (const uint8_t *)img, (size_t)img_len,
+                   (const uint8_t *)sealed, (size_t)sealed_len, 1,
+                   g_ps4_need_write, sizeof g_ps4_need_write);
+    return APFS_OK;
+}
+
+/*
+ * What the open image holds:
+ *   {"ok":true,"key_ver":6,"revision":7,"blocks":325,"need_write":"",
+ *    "title_id":"CUSA07823","title":"...","detail":"...","account":"...",
+ *    "files":[{"path":"sce_sys/param.sfo","size":2728,"compressed":false},...]}
+ */
+EMSCRIPTEN_KEEPALIVE
+const char *apw_ps4_info_json(void)
+{
+    sbuf_t b = {0};
+    const apfs_header_t *h;
+    uint8_t *sfo = NULL;
+    size_t sfo_len = 0;
+    char text[256];
+
+    if (!g_ps4) { sb_puts(&b, "{\"ok\":false}"); return publish(&b); }
+    h = apfs_info(g_ps4);
+    sb_printf(&b, "{\"ok\":true,\"key_ver\":%u,\"revision\":%d,\"blocks\":%llu,\"need_write\":",
+              h->key_ver, apfs_sealed_revision(g_ps4), (unsigned long long)h->blocks);
+    sb_json_str(&b, g_ps4_need_write);
+
+    /* The save's own param.sfo: which game, which slot, whose. */
+    if (apfs_read(g_ps4, "sce_sys/param.sfo", &sfo, &sfo_len) == APFS_OK) {
+        static const char *const keys[][2] = {
+            { "title_id", "TITLE_ID" }, { "title", "MAINTITLE" }, { "detail", "SUBTITLE" },
+        };
+        uint64_t id = 0;
+        for (size_t i = 0; i < sizeof keys / sizeof *keys; i++) {
+            if (asfo_string(sfo, sfo_len, keys[i][1], text, sizeof text) != ASFO_OK) continue;
+            sb_printf(&b, ",\"%s\":", keys[i][0]);
+            sb_json_str(&b, text);
+        }
+        if (asfo_account_id(sfo, sfo_len, &id) == ASFO_OK && id)
+            sb_printf(&b, ",\"account\":\"%016llx\"", (unsigned long long)id);
+        apfs_free(sfo);
+    }
+
+    sb_puts(&b, ",\"files\":[");
+    for (int i = 0; i < apfs_file_count(g_ps4); i++) {
+        apfs_file_t f;
+        if (apfs_file_at(g_ps4, i, &f) != APFS_OK) continue;
+        sb_puts(&b, i ? ",{\"path\":" : "{\"path\":");
+        sb_json_str(&b, f.path);
+        sb_printf(&b, ",\"size\":%llu,\"compressed\":%s}", (unsigned long long)f.size,
+                  (f.flags & APFS_FILE_COMPRESSED) ? "true" : "false");
+    }
+    sb_puts(&b, "]}");
+    return publish(&b);
+}
+
+/* One file out of the open image. Its bytes are in apw_savedata_out(). */
+EMSCRIPTEN_KEEPALIVE
+int apw_ps4_read(const char *path)
+{
+    uint8_t *data = NULL;
+    size_t len = 0;
+    int rc;
+
+    sd_out_free();
+    if (!g_ps4) return APFS_ERR_ARG;
+    rc = apfs_read(g_ps4, path, &data, &len);
+    if (rc != APFS_OK) return rc;
+    /* Handed over rather than copied: apfs_free() is free(). */
+    g_sd_out = data;
+    g_sd_out_len = len;
+    return APFS_OK;
+}
+
+/* Replace one file in the open image. Nothing comes out until a build. */
+EMSCRIPTEN_KEEPALIVE
+int apw_ps4_replace(const char *path, const char *data, int len)
+{
+    if (!g_ps4 || !path || len < 0) return APFS_ERR_ARG;
+    return apfs_replace(g_ps4, path, (const uint8_t *)data, (size_t)len);
+}
+
+/* The image with every replacement so far, re-signed and re-encrypted, in
+ * apw_savedata_out(). The image stays open, so more can follow. */
+EMSCRIPTEN_KEEPALIVE
+int apw_ps4_build(void)
+{
+    uint8_t *out = NULL;
+    size_t len = 0;
+    int rc;
+
+    sd_out_free();
+    if (!g_ps4) return APFS_ERR_ARG;
+    rc = apfs_build(g_ps4, &out, &len);
+    if (rc != APFS_OK) return rc;
+    g_sd_out = out;
+    g_sd_out_len = len;
+    return APFS_OK;
+}
+
+/*
+ * Sign the open image to an account: ACCOUNT_ID in sce_sys/param.sfo, as the
+ * desktop app's "Sign to your account" does. Zero is refused -- it would take
+ * the owner away rather than set one. A build afterwards writes it out.
+ */
+EMSCRIPTEN_KEEPALIVE
+int apw_ps4_sign(const char *account_hex)
+{
+    uint8_t *sfo = NULL;
+    size_t sfo_len = 0;
+    uint64_t id;
+    int rc;
+
+    g_ps4_why = NULL;
+    if (!g_ps4 || !account_hex || strlen(account_hex) != 16) {
+        g_ps4_why = "the account ID needs 16 hex digits";
+        return APFS_ERR_ARG;
+    }
+    id = strtoull(account_hex, NULL, 16);
+    if (!id) {
+        g_ps4_why = "an account ID of zero would take the save's owner away rather than set one";
+        return APFS_ERR_ARG;
+    }
+
+    rc = apfs_read(g_ps4, "sce_sys/param.sfo", &sfo, &sfo_len);
+    if (rc != APFS_OK) return rc;
+    rc = asfo_set_account_id(sfo, sfo_len, id);
+    if (rc != ASFO_OK) {
+        apfs_free(sfo);
+        g_ps4_why = rc == ASFO_ERR_MISSING
+            ? "this save's param.sfo carries no ACCOUNT_ID to assign"
+            : "this save's param.sfo is not one a PS4 wrote (no eight-byte ACCOUNT_ID)";
+        return APFS_ERR_FAILED;
+    }
+    rc = apfs_replace(g_ps4, "sce_sys/param.sfo", sfo, sfo_len);
+    apfs_free(sfo);
     return rc;
 }

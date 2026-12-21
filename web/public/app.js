@@ -10,6 +10,7 @@ import { initSettings, loadSettings, updateSettings, effectiveBigEndian,
          byteOrderForced, BYTE_ORDERS } from './settings.js';
 import { initPsp } from './psp.js';
 import { initPs3, ps3SettingsChanged } from './ps3.js';
+import { initPs4, ps4SettingsChanged } from './ps4.js';
 
 const TYPE = { 1: 'Save Wizard', 2: 'BSD', 3: 'Python' };
 
@@ -1047,13 +1048,16 @@ $('db-search').addEventListener('keydown', (e) => {
 /*
  * The consoles' own savedata encryption, and the settings that steer it.
  *
- * Both panels share this page's worker -- it is the same wasm module, with
- * core/psp and core/ps3 compiled in, so there is nothing else to start.
+ * The panels share this page's worker -- it is the same wasm module, with
+ * core/psp, core/ps3 and core/ps4 compiled in, so there is nothing else to
+ * start.
  */
 initPsp(call);
 initPs3(call);
+initPs4(call);
 initSettings(call, (res) => {
     ps3SettingsChanged(res);
+    ps4SettingsChanged();
     renderByteOrder();
 });
 

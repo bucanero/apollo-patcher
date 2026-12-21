@@ -471,6 +471,14 @@
 }
 .psp-facts dt { color: var(--ink-dim); }
 .psp-facts dd { margin: 0; overflow-wrap: anywhere; }
+
+/* The PS4 panel's file list: path, size, and its two actions per row. */
+table.ps4-files { width: 100%; border-collapse: collapse; margin: 0.3rem 0 0.5rem; }
+table.ps4-files td { padding: 0.25rem 0.4rem; border-top: 1px solid var(--line);
+                     vertical-align: baseline; }
+table.ps4-files td:first-child { overflow-wrap: anywhere; }
+table.ps4-files td.ps4-size { text-align: right; white-space: nowrap; color: var(--ink-dim); }
+table.ps4-files tr.dim code { opacity: 0.7; }
 .psp-facts select {
     max-width: 100%;
     padding: 3px 6px;

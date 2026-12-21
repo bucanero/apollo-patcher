@@ -73,9 +73,19 @@ VERIFIED    = ../tools/verified.json
 # second module's duplicated crypto, second heap and second instantiate.
 # ../core/sfo.c is the PARAM.SFO container, which the PSP path now shares with
 # every other console rather than carrying its own copy of.
+#
+# ../core/ps4/ is the PS4's encrypted save image: sdtool, vendored, behind
+# pfs_savedata.h. Its AES-XTS, CBC and HMAC-SHA256 come out of the same
+# mbedTLS. Deliberately NOT on the include path below -- apollo-lib has a
+# keys.h of its own -- so it is included as "ps4/pfs_savedata.h", and its
+# files find each other by their own directory. Compiled with
+# SDTOOL_PLATFORM_RANDOM: only creating a container wants random bytes, and
+# nothing here creates one (see PS4_CFLAGS).
+PS4_SRCS    = ../core/ps4/crypto.c ../core/ps4/keys.c ../core/ps4/sealedkey.c \
+			  ../core/ps4/pfs.c ../core/ps4/util.c ../core/ps4/pfs_savedata.c
 SRCS        = src/apollo_wasm.c ../core/apollo_ctrl.c ../core/sfo.c \
 			  ../core/psp/kirk_engine.c ../core/psp/psp_savedata.c \
-			  ../core/ps3/pfd_savedata.c
+			  ../core/ps3/pfd_savedata.c $(PS4_SRCS)
 STATIC      = $(wildcard public/*)
 
 CC          = emcc
@@ -130,6 +140,7 @@ CFLAGS      = -O3 -Wall \
 			  -I../core \
 			  -I../core/psp \
 			  -I../core/ps3 \
+			  -DSDTOOL_PLATFORM_RANDOM \
 			  --use-port=zlib
 
 # -sSTACK_SIZE: Emscripten's 64KB default is below MicroPython's own 40KB stack
@@ -152,7 +163,7 @@ LDFLAGS     = -sMODULARIZE=1 -sEXPORT_ES6=1 -sENVIRONMENT=worker \
 			  --profiling-funcs \
 			  -sALLOW_MEMORY_GROWTH=1 -sSTACK_SIZE=4MB -sINVOKE_RUN=0 \
 			  -sEXPORTED_RUNTIME_METHODS='["FS","UTF8ToString","stringToNewUTF8","HEAPU8"]' \
-			  -sEXPORTED_FUNCTIONS='["_malloc","_free","_apw_version","_apw_is_be","_apw_open","_apw_close","_apw_codes_json","_apw_code_text","_apw_set_code_text","_apw_code_is_edited","_apw_code_flags","_apw_set_code_type","_apw_code_type","_apw_export_patch","_apw_export_size","_apw_export_mismatches","_apw_revert_code","_apw_set_option","_apw_apply","_apw_reset_vars","_apw_psp_sfo_json","_apw_psp_key_from_file","_apw_psp_key_from_db","_apw_psp_decrypt","_apw_psp_encrypt","_apw_psp_resign","_apw_psp_set_fuse_id","_apw_psp_fuse_id","_apw_savedata_out","_apw_savedata_out_size","_apw_psp_error","_apw_ps3_pfd_json","_apw_ps3_sfo_directory","_apw_ps3_key_from_hex","_apw_ps3_key_from_db","_apw_ps3_decrypt","_apw_ps3_encrypt","_apw_ps3_verify","_apw_ps3_resign","_apw_ps3_error","_apw_ps3_set_console","_apw_ps3_console","_apw_ps3_dhk_from_db","_apw_ps3_rebind","_apw_ps3_account_id","_apw_ps3_account_resign"]'
+			  -sEXPORTED_FUNCTIONS='["_malloc","_free","_apw_version","_apw_is_be","_apw_open","_apw_close","_apw_codes_json","_apw_code_text","_apw_set_code_text","_apw_code_is_edited","_apw_code_flags","_apw_set_code_type","_apw_code_type","_apw_export_patch","_apw_export_size","_apw_export_mismatches","_apw_revert_code","_apw_set_option","_apw_apply","_apw_reset_vars","_apw_psp_sfo_json","_apw_psp_key_from_file","_apw_psp_key_from_db","_apw_psp_decrypt","_apw_psp_encrypt","_apw_psp_resign","_apw_psp_set_fuse_id","_apw_psp_fuse_id","_apw_savedata_out","_apw_savedata_out_size","_apw_psp_error","_apw_ps3_pfd_json","_apw_ps3_sfo_directory","_apw_ps3_key_from_hex","_apw_ps3_key_from_db","_apw_ps3_decrypt","_apw_ps3_encrypt","_apw_ps3_verify","_apw_ps3_resign","_apw_ps3_error","_apw_ps3_set_console","_apw_ps3_console","_apw_ps3_dhk_from_db","_apw_ps3_rebind","_apw_ps3_account_id","_apw_ps3_account_resign","_apw_ps4_error","_apw_ps4_keys","_apw_ps4_keys_json","_apw_ps4_close","_apw_ps4_open","_apw_ps4_info_json","_apw_ps4_read","_apw_ps4_replace","_apw_ps4_build","_apw_ps4_sign"]'
 
 .PHONY: all serve verify clean
 

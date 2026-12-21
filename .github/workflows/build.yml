@@ -168,6 +168,13 @@ jobs:
     - name: Run PSP savedata test
       run: ./build/apollo_psp_test
 
+    # The PS4's encrypted save containers. No keys or saves ship, so it makes
+    # throwaway keys and builds containers with them; a regression here means
+    # opening, reading, replacing or rebuilding has stopped agreeing with
+    # sdtool's own verifier.
+    - name: Run PS4 savedata test
+      run: ./build/apollo_ps4_test
+
     # CMakeLists.txt does not set a deployment target. Use macOS 11.0, the first
     # Apple Silicon release, as one baseline for both slices. Fail before upload
     # if a shipped executable or link input loses a CPU slice, or if a
