@@ -1,14 +1,18 @@
 /*
  * pfs_savedata - the PS4's own save data encryption, as buffers.
  *
- * A PS4 save copied off the console with the system menu's "Copy to USB" is
- * not a folder of files. It is two files per save slot:
+ * A PS4 save exported with the system menu's copy to USB storage is not a
+ * folder of files. It is two files per save slot, filed under
+ * PS4/SAVEDATA/<user>/<title ID>/:
  *
- *   sdimg_SAVEDATA00   the save itself: a whole PFS filesystem image, every
+ *   SAVEDATA00         the save itself: a whole PFS filesystem image, every
  *                      block of it AES-XTS encrypted and every block's HMAC
  *                      kept beside the pointer to it
  *   SAVEDATA00.bin     the 96-byte SEALED KEY: the image's master key,
  *                      encrypted and signed with a key of the console's
+ *
+ * The same pair taken straight off the console's hard drive names the image
+ * sdimg_SAVEDATA00 instead; the contents are the same, and both are handled.
  *
  * Inside the image is what this repo has always called a PS4 save -- a folder
  * with sce_sys/param.sfo, and the game's own files beside it. Every patch in
@@ -135,13 +139,15 @@ int apfs_header(const uint8_t *image, size_t len, apfs_header_t *out);
 
 /*
  * The sealed key's name for an image, and the image candidates for a sealed
- * key. On a USB export the image is "sdimg_<name>" and the key "<name>.bin";
- * sdtool's own convention is "<name>" and "<name>.bin". Leaf names only.
+ * key. The system menu's export names the image "<name>" and the key
+ * "<name>.bin" -- as sdtool does -- and that is candidate 0; a copy taken off
+ * the console's hard drive names the image "sdimg_<name>", candidate 1.
+ * Leaf names only.
  *
- *   apfs_sealed_key_name("sdimg_SAVEDATA00") -> "SAVEDATA00.bin"
  *   apfs_sealed_key_name("SAVEDATA00")       -> "SAVEDATA00.bin"
- *   apfs_image_name("SAVEDATA00.bin", 0)     -> "sdimg_SAVEDATA00"
- *   apfs_image_name("SAVEDATA00.bin", 1)     -> "SAVEDATA00"
+ *   apfs_sealed_key_name("sdimg_SAVEDATA00") -> "SAVEDATA00.bin"
+ *   apfs_image_name("SAVEDATA00.bin", 0)     -> "SAVEDATA00"
+ *   apfs_image_name("SAVEDATA00.bin", 1)     -> "sdimg_SAVEDATA00"
  *
  * APFS_ERR_ARG for a name that cannot be one (no ".bin", too long).
  */

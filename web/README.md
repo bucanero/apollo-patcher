@@ -34,6 +34,9 @@ public/psp.js        the PSP savedata panel — the console's own encryption,
                      patcher page; the shared calls beneath it also drive the
                      optional stage inside the tools page's game dialogs
 public/ps3.js        the PS3's, the same layer one console up
+public/ps4.js        the PS4's encrypted save image (+ its .bin): open it
+                     with the person's own key file, take files out, put them
+                     back. The keys stay in the worker; see "PS4 keys" below
 public/settings.js   byte order, and which console a save is written FOR (the
                      PSP's Fuse ID, the PS3's console and account IDs). The dialog is on the
                      patcher page; the store is read by both
@@ -49,8 +52,8 @@ dist/                build output — exactly what gets published
 ## Two pages
 
 `index.html` is the **patcher**: every patch in the database, the whole code
-list, tick what you want. The two console savedata panels and Settings live
-there too.
+list, tick what you want. The three console savedata panels and Settings
+live there too.
 
 `tools.html` is narrower on purpose: one **Decrypt** and one **Re-encrypt** (or
 **Fix checksum**) button per game, instead of a code list the user has to
@@ -154,6 +157,32 @@ previous runs.
   to the first value would silently choose a user profile or character slot on
   the player's behalf.
 
+## PS4 keys
+
+The PS4 panel is the one place the page asks for something it does not
+ship: the console's own keys, as a key file in pkg_pfs_tool's `config.ini`
+format (sdtool's `keys.ini`). Nothing opens without them. How they are
+handled is deliberate, because they are somebody's console keys:
+
+- **Transferred straight to the worker** and parsed there. The page thread
+  keeps the file's name and what it held (`33 keys — sealed key revisions
+  1-10, …`), never the bytes; the worker zeroes the text, in its own buffer and
+  in the wasm heap, once it is parsed.
+- **Never stored.** Not in `localStorage` with the other settings, not
+  anywhere. Closing the panel keeps them for the rest of the tab, so the next
+  save does not need them again; reloading the page forgets them.
+- **Never sent.** Like everything else on the page, nothing is uploaded.
+
+The image is a **session** in the worker (`apw_ps4_*` in `src/apollo_wasm.c`):
+opened once, so taking three files out and putting two back costs one copy of
+the image into the heap rather than one per action. Each put-back returns the
+whole image with every change made so far. The sealed key is never rewritten;
+the panel says to keep it beside the new image as it is.
+
+`build/apollo_ps4_test --make DIR [PARAM.SFO]` writes a throwaway key file and
+a save made with it, for trying the panel without real keys. Given a real PS4
+`param.sfo`, the save also has a name and an account to sign.
+
 ## Verifying the tools
 
 ```bash
@@ -226,10 +255,12 @@ the `.wasm` is byte-identical to the shipped one.
 This patches save **data**, in the browser, with no server and no upload.
 
 It **can** take off the PSP's and the PS3's own savedata encryption — that is
-what the two console panels are for, and what the optional stage inside each
-PSP or PS3 game card does. It **cannot** decrypt a PS4 or Vita save: those
-arrive already decrypted from the console-side Apollo app, and there is no
-layer here to remove.
+what those two console panels are for, and what the optional stage inside each
+PSP or PS3 game card does. It can open an **encrypted PS4 save** too, given the
+console's keys (the PS4 panel), but only by hand: take a file out, patch it
+above, put it back. The PS4 game cards on the tools page do not drive that
+layer themselves. It **cannot** decrypt a Vita save: those arrive already
+decrypted from the console-side Apollo app.
 
 For a folder of saves rather than one file at a time, and for PS1/PS2 `.PSV`
 containers, use the [desktop app](../README.md#desktop-gui).

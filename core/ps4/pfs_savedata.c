@@ -53,15 +53,17 @@ static void sink(int level, const char *msg) {
         s_user_log(level, msg);
 }
 
-/* sdtool prints to stdout/stderr until it is given somewhere else to go. */
-static void hook(void) { sdtool_set_log(sink); }
+/* sdtool prints to stdout/stderr until it is given somewhere else to go.
+ * Called at the start of every operation, which is also where the last
+ * operation's error stops being this one's. */
+static void hook(void) { sdtool_set_log(sink); s_last[0] = '\0'; }
 
 static int fail(int code, const char *why) {
     if (why) snprintf(s_last, sizeof s_last, "%s", why);
     return code;
 }
 
-void apfs_set_log(apfs_log_fn fn) { s_user_log = fn; hook(); }
+void apfs_set_log(apfs_log_fn fn) { s_user_log = fn; sdtool_set_log(sink); }
 const char *apfs_last_error(void) { return s_last; }
 
 const char *apfs_strerror(int err) {
@@ -206,7 +208,7 @@ int apfs_image_name(const char *sealed_leaf, int candidate, char *out, size_t ou
     if (!ends_with(sealed_leaf, n, ".bin") || n == 4 ||
         strchr(sealed_leaf, '/') || strchr(sealed_leaf, '\\'))
         return APFS_ERR_ARG;
-    int w = snprintf(out, out_len, "%s%.*s", candidate == 0 ? "sdimg_" : "",
+    int w = snprintf(out, out_len, "%s%.*s", candidate == 1 ? "sdimg_" : "",
                      (int)(n - 4), sealed_leaf);
     return w > 0 && (size_t)w < out_len ? APFS_OK : APFS_ERR_ARG;
 }

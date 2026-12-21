@@ -3,12 +3,19 @@
  * (core/ps4/pfs_savedata.c, over the sdtool code beside it).
  *
  *   test_ps4                      run every self-contained check
- *   test_ps4 --corpus DIR KEYS    walk a tree of real sdimg_/.bin pairs with a
+ *   test_ps4 --corpus DIR KEYS    walk a tree of real image/.bin pairs with a
  *                                 real key file: open, verify, rebuild
  *                                 unchanged, patch the largest file and read
  *                                 it back, and patch-and-revert it, requiring
  *                                 the input byte for byte
  *   test_ps4 --list IMAGE KEYS    what one real save holds
+ *   test_ps4 --make DIR [SFO]     write a throwaway key file and a key version
+ *                                 9 save made with it -- DIR/keys.ini,
+ *                                 DIR/SAVEDATA00, DIR/SAVEDATA00.bin --
+ *                                 for trying a front-end without real keys.
+ *                                 SFO, a real PS4 param.sfo, stands in for
+ *                                 the random one, so the save has a name and
+ *                                 an account to sign
  *   test_ps4 --patch IMAGE KEYS SAVEPATCH FILE [CODE...]
  *                                 the desktop app's whole chain, end to end:
  *                                 lift FILE out of IMAGE, apply the patch's
@@ -195,12 +202,12 @@ static void check_names(void)
     CHECK("SAVEDATA00 -> SAVEDATA00.bin",
           apfs_sealed_key_name("SAVEDATA00", out, sizeof out) == APFS_OK &&
           strcmp(out, "SAVEDATA00.bin") == 0);
-    CHECK("SAVEDATA00.bin -> sdimg_SAVEDATA00 first",
+    CHECK("SAVEDATA00.bin -> SAVEDATA00 first (the system menu's export)",
           apfs_image_name("SAVEDATA00.bin", 0, out, sizeof out) == APFS_OK &&
-          strcmp(out, "sdimg_SAVEDATA00") == 0);
-    CHECK("...then SAVEDATA00",
-          apfs_image_name("SAVEDATA00.bin", 1, out, sizeof out) == APFS_OK &&
           strcmp(out, "SAVEDATA00") == 0);
+    CHECK("...then sdimg_SAVEDATA00 (a copy off the hard drive)",
+          apfs_image_name("SAVEDATA00.bin", 1, out, sizeof out) == APFS_OK &&
+          strcmp(out, "sdimg_SAVEDATA00") == 0);
     CHECK("no .bin, no image name", apfs_image_name("SAVEDATA00", 0, out, sizeof out) == APFS_ERR_ARG);
     CHECK("\".bin\" alone, no image name", apfs_image_name(".bin", 1, out, sizeof out) == APFS_ERR_ARG);
     CHECK("a bare \"sdimg_\" has no key name", apfs_sealed_key_name("sdimg_", out, sizeof out) == APFS_ERR_ARG);
@@ -233,8 +240,10 @@ static void make_tree(void)
     char path[1024];
     snprintf(g_tmp, sizeof g_tmp, "apollo_ps4_test.%ld.tmp", (long)(g_rng & 0xFFFFFF));
     for (int i = 0; i < NFILES; i++) {
-        g_files[i].data = malloc(g_files[i].len);
-        fill(g_files[i].data, g_files[i].len);
+        if (!g_files[i].data) {
+            g_files[i].data = malloc(g_files[i].len);
+            fill(g_files[i].data, g_files[i].len);
+        }
         snprintf(path, sizeof path, "%s/%s", g_tmp, g_files[i].path);
         char *slash = strrchr(path, '/');
         *slash = '\0';
@@ -887,8 +896,50 @@ static int run_patch(const char *image_path, const char *keys_path, const char *
     return g_fails ? 1 : 0;
 }
 
+static int run_make(const char *dir, const char *sfo_path)
+{
+    char path[1024];
+    keyset_t ks;
+    uint8_t *img = NULL, sealed[0x60];
+    size_t len = 0;
+
+    apfs_set_random(test_random);
+    apfs_set_log(log_sink);
+    if (sfo_path) {
+        uint8_t *sfo = NULL;
+        size_t sfo_len = 0;
+        if (!read_all(sfo_path, &sfo, &sfo_len)) {
+            printf("cannot read %s\n", sfo_path);
+            return 1;
+        }
+        g_files[0].len = sfo_len;
+        g_files[0].data = sfo;   /* make_tree() keeps a supplied one */
+    }
+    make_tree();
+    char *keys = make_keys(NULL);
+    keys_parse(keys, strlen(keys), "test", &ks);
+    int ok = make_container(&ks, 9, 200, &img, &len, sealed);
+    drop_tree();
+    if (ok) {
+        mkdirs(dir);
+        snprintf(path, sizeof path, "%s/keys.ini", dir);
+        ok = write_file(path, keys, strlen(keys));
+        snprintf(path, sizeof path, "%s/SAVEDATA00", dir);
+        ok = ok && write_file(path, img, len);
+        snprintf(path, sizeof path, "%s/SAVEDATA00.bin", dir);
+        ok = ok && write_file(path, sealed, sizeof sealed);
+    }
+    printf(ok ? "wrote %s/keys.ini, SAVEDATA00 and SAVEDATA00.bin (throwaway keys)\n"
+              : "could not write the files into %s\n", dir);
+    free(keys);
+    free(img);
+    return ok ? 0 : 1;
+}
+
 int main(int argc, char **argv)
 {
+    if (argc > 2 && strcmp(argv[1], "--make") == 0)
+        return run_make(argv[2], argc > 3 ? argv[3] : NULL);
     if (argc > 5 && strcmp(argv[1], "--patch") == 0) {
         apfs_set_log(log_sink);
         return run_patch(argv[2], argv[3], argv[4], argv[5], argv + 6, argc - 6);

@@ -18,7 +18,7 @@ way it does, or you are working on the code, start at
 - [The patcher screen](#the-patcher-screen)
 - [PSP and PS3: the console's own encryption](#psp-and-ps3-the-consoles-own-encryption)
 - [PS1 and PS2: saves in a .PSV container](#ps1-and-ps2-saves-in-a-psv-container)
-- [PS4: encrypted saves copied to USB](#ps4-encrypted-saves-copied-to-usb)
+- [PS4: encrypted saves](#ps4-encrypted-saves)
 - [Settings](#settings)
 - [Moving a save to another console or account](#moving-a-save-to-another-console-or-account)
 - [Driving files by hand](#driving-files-by-hand)
@@ -65,7 +65,7 @@ being clear about:
 [PS1 and PS2](#ps1-and-ps2-saves-in-a-psv-container).
 
 ² The PS4's own keys, which do not come with the app. See
-[PS4: encrypted saves](#ps4-encrypted-saves-copied-to-usb).
+[PS4: encrypted saves](#ps4-encrypted-saves).
 
 The app does **not** get saves off a console for you, and it cannot decrypt a
 Vita save that is still in the console's own format — those arrive already
@@ -173,7 +173,7 @@ For four of the six consoles a save is a **folder** with the console's metadata
 file inside it. For PS1 and PS2 it is a **single `.PSV` file**, because those
 consoles kept saves in memory-card blocks and never wrote files at all. A PS4
 save still in the console's encryption is a **pair of files**, an image and
-its key: see [PS4: encrypted saves](#ps4-encrypted-saves-copied-to-usb).
+its key: see [PS4: encrypted saves](#ps4-encrypted-saves).
 
 You do not have to know which is which — the scan looks for both.
 
@@ -402,16 +402,20 @@ hand and re-signing all work for every save regardless.
 
 ---
 
-## PS4: encrypted saves copied to USB
+## PS4: encrypted saves
 
-A save copied off a PS4 with the system menu's **Copy to USB** is not a folder
-of files. It is two files per save, filed under
+A save the PS4 exports to USB storage from its own menu is not a folder of
+files. It is two files per save, filed under
 `PS4/SAVEDATA/<user>/<title ID>/`:
 
 | | |
 |---|---|
-| `sdimg_SAVEDATA00` | the save itself: a whole filesystem image, encrypted |
+| `SAVEDATA00` | the save itself: a whole filesystem image, encrypted |
 | `SAVEDATA00.bin` | the 96-byte **sealed key** that opens it |
+
+The same pair copied straight off the console's hard drive calls the image
+`sdimg_SAVEDATA00` instead. The app takes either: both halves are recognised
+by what is in them, not by their names.
 
 The files a patch addresses are inside the image. The app opens it, lifts the
 file out, patches it, puts it back, re-signs every hash above it and
@@ -534,7 +538,7 @@ re-signs a save on the console itself.
 
 - **Key file** — the PS4's keys, for saves still in the console's encryption.
   Unlike everything else here it changes what can be **read**: see
-  [PS4: encrypted saves](#ps4-encrypted-saves-copied-to-usb). Chosen with
+  [PS4: encrypted saves](#ps4-encrypted-saves). Chosen with
   **Choose...** and kept as a path; the keys stay in your own file.
   **Forget** stops using it. `$APOLLO_PS4_KEYS` stands in when none is set,
   which is how `--scan` and `--open` can be given one.
@@ -774,7 +778,7 @@ console:
 
 Vita saves must be **decrypted by the console-side app** before this one can
 do anything useful with them. PS4 saves can come across either way: decrypted
-by apollo-ps4, or as the encrypted pair **Copy to USB** writes, given the
+by apollo-ps4, or as the encrypted pair the console's own USB export writes, given the
 console's keys. PSP and PS3 saves can come across raw — this app takes the
 console's layer off itself.
 

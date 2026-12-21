@@ -159,7 +159,8 @@ struct SaveEntry {
     bool        container = false;
     std::vector<uint64_t> file_sizes;
     // ...and a PS4 save still in the console's encryption: `path` is the image
-    // (sdimg_SAVEDATA00), `pfs_sealed` its sealed key (SAVEDATA00.bin), and
+    // (SAVEDATA00, or sdimg_SAVEDATA00 when it was taken off the hard drive),
+    // `pfs_sealed` its sealed key (SAVEDATA00.bin), and
     // `files` are paths INSIDE the image. Also `container`, so everything that
     // must not stat a file finds out the same way it does for a .PSV; `pfs`
     // is for the few places the two containers differ. `files` is empty when
@@ -372,8 +373,8 @@ struct AppState {
 
     // ---- the PS4's encrypted save image ----------------------------------
     //
-    // The same shape again, with a cipher on top. A PS4 save copied to USB is
-    // a filesystem IMAGE (sdimg_SAVEDATA00) and the sealed key that opens it
+    // The same shape again, with a cipher on top. A PS4 save exported to USB
+    // is a filesystem IMAGE (SAVEDATA00) and the sealed key that opens it
     // (SAVEDATA00.bin); the file a code addresses is inside. So it is lifted
     // out to a scratch copy, patched there, and put back -- which re-signs
     // every hash above it and re-encrypts the image. The sealed key is not
@@ -381,7 +382,7 @@ struct AppState {
     struct Ps4Pfs {
         bool        found = false;      // the target came out of an image
         bool        wrap  = true;       // put it back afterwards
-        std::string image;              // sdimg_...
+        std::string image;              // SAVEDATA00 (or sdimg_SAVEDATA00)
         std::string sealed;             // ....bin
         std::string inner;              // the path inside the image
         int         index = -1;         // ...and which of save.files it is
@@ -4466,7 +4467,7 @@ static void apply_run() {
     // would leave the actual save unprotected while the checkbox said
     // otherwise, which is worse than not offering a backup at all.
     //
-    // The same for a PS4 image: what gets rewritten is sdimg_..., never its
+    // The same for a PS4 image: what gets rewritten is the image, never its
     // sealed key, which a rebuild leaves valid and untouched.
     const std::string backup_of = g_app.psvcard.found ? g_app.psvcard.path
                                 : g_app.ps4pfs.found  ? g_app.ps4pfs.image
@@ -6300,8 +6301,9 @@ static void draw_settings_window() {
                                         : ImVec4(0.95f, 0.65f, 0.35f, 1.0f),
                                    "%s", ps4_keys_status().c_str());
             }
-            hint("A save copied with the PS4's \"Copy to USB\" is an encrypted image "
-                 "(sdimg_SAVEDATA00) and its sealed key (SAVEDATA00.bin). Opening one "
+            hint("A save the PS4 exports to USB is an encrypted image (SAVEDATA00) "
+                 "and its sealed key (SAVEDATA00.bin); one taken off the hard drive "
+                 "is called sdimg_SAVEDATA00 instead. Opening either "
                  "takes the console's own keys, which do not ship with Apollo: point "
                  "this at a key file in pkg_pfs_tool's config.ini format (sdtool's "
                  "keys.ini). Rescan the saves folder after choosing one.");

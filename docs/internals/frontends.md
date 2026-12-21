@@ -467,6 +467,13 @@ Two things follow from having no folder:
   still the one it describes — worth knowing before patching, since a save that
   already disagrees would have the damage signed into place.
 
+A third panel handles the **PS4's encrypted save image** — `SAVEDATA00` (or
+`sdimg_SAVEDATA00` off a hard drive) and its sealed key — and differs from both: it asks for a THIRD file, the
+console's keys, which nothing ships, and it keeps the image open in the worker
+so files can be taken out and put back one after another. The key file is
+handed to the worker and stored nowhere. See
+[save data](savedata.md#in-the-web-front-end).
+
 Both key databases are fetched from the CDN like the patches are; `games.conf`
 is 23 times the size of the PSP's, so it is fetched when the panel opens
 rather than at page load.

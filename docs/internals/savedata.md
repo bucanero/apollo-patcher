@@ -16,7 +16,7 @@ itself the first half of the identification:
 | `<save>/PARAM.SFO`, with `SAVEDATA_PARAMS` | PSP | yes, per-title game key |
 | `<save>/PARAM.SFO`, without | PS3 | yes, `PARAM.PFD` |
 | `<save>/sce_sys/param.sfo`, with `TITLE_ID` | PS4 | no |
-| `sdimg_<name>` beside a 96-byte `<name>.bin` | PS4 | yes, the whole image |
+| `<name>` beside a 96-byte `<name>.bin` (or `sdimg_<name>`) | PS4 | yes, the whole image |
 | `<save>/sce_sys/param.sfo`, without | Vita | no |
 
 **PS1 and PS2 are neither a folder nor an SFO.** Those consoles kept saves in
@@ -217,16 +217,20 @@ The crypto itself is `core/psp/` and `core/ps3/`, described above.
 
 ## PS4 — the encrypted save image
 
-A PS4 save that came off the console through the system menu's **Copy to
-USB** is not a folder. It is two files, filed under
-`PS4/SAVEDATA/<user>/<title ID>/`:
+A PS4 save exported to USB storage from the system menu is not a folder. It
+is two files, filed under `PS4/SAVEDATA/<user>/<title ID>/`:
 
 ```
-sdimg_autosave (12,582,912 bytes)   a PFS filesystem image, AES-XTS throughout
-  └─ sce_sys/param.sfo, account.dat, ...  what apollo-ps4 would have decrypted
-autosave.bin (96 bytes)             the sealed key: the image's master key,
+Slot00 (10,485,760 bytes)           a PFS filesystem image, AES-XTS throughout
+  └─ sce_sys/param.sfo, GAME1, ...  what apollo-ps4 would have decrypted
+Slot00.bin (96 bytes)               the sealed key: the image's master key,
                                     encrypted and signed with the console's
 ```
+
+The same pair taken straight off the console's hard drive -- as the
+Borderlands and Diablo III saves measured below were -- names the image
+`sdimg_Slot00`. Nothing inside differs, so both are handled: the export's
+`<name>` is looked for first, then `sdimg_<name>`.
 
 So it is the `.PSV` problem and the PSP/PS3 problem at once: a container
 holding the files a patch addresses, *and* a cipher over all of it. Patching
@@ -293,18 +297,20 @@ rebuild that changes the header brings the backup up to date.
 
 ### Measured on real saves
 
-`apollo_ps4_test --corpus` over 26 console saves from three games (Borderlands
-and Borderlands 3, both regions, and Diablo III; content key versions 5 and 6,
-sealed key revisions 6 and 7). The synthetic containers the self-contained
-checks build cover versions 1, 3 and 9:
+`apollo_ps4_test --corpus` over 27 console saves from four games: 26 taken off
+a console's hard drive (Borderlands and Borderlands 3, both regions, and
+Diablo III; content key versions 5 and 6, sealed key revisions 6 and 7) and
+one exported to USB from the system menu (CUSA00044, content key version 1,
+sealed key revision 1). The synthetic containers the self-contained checks
+build cover versions 1, 3 and 9:
 
 | | |
 |---|---|
-| open with the right keys | 26 |
-| pass sdtool's verifier as they arrived | 25 — the other carries a stale auth code from whatever tool last touched it, which sdtool's own `verify` reports too |
-| rebuild unchanged, byte for byte | 26 |
-| patch the largest file, rebuild, reopen, read back, verify | 26 |
-| patch and revert in one session, byte for byte | 26 |
+| open with the right keys | 27 |
+| pass sdtool's verifier as they arrived | 26 — the other carries a stale auth code from whatever tool last touched it, which sdtool's own `verify` reports too |
+| rebuild unchanged, byte for byte | 27 |
+| patch the largest file, rebuild, reopen, read back, verify | 27 |
+| patch and revert in one session, byte for byte | 27 |
 
 `--patch` then runs the desktop app's whole chain with the real engine: the
 Diablo III save's `account.dat` lifted out, the database's *Decrypt* code
@@ -328,8 +334,31 @@ folder under the cache, one per image; Apply backs up the image, runs the
 codes, and puts the file back. **Sign to your account** rewrites `param.sfo`
 inside the image the same way.
 
-The web front-end does not handle these yet: it would need the person to hand
-a key file to the page, which is a question of its own.
+### In the web front-end
+
+A PS4 panel beside the PSP and PS3 ones. It takes three files — the key file,
+the image, the sealed key — recognised by content rather than by name, opens
+the image, and lists every file inside with a **decrypt** (download it) and a
+**put back** (take an edited one and rebuild the image) each, plus **Sign to
+your account** once Settings names one. The image is a session in the worker,
+so a put-back returns the image with every change so far.
+
+The key file is the question that kept this out of the first cut, and the
+answer is that the page never holds it: it is transferred straight to the
+worker, parsed, and zeroed, and it is stored nowhere — reloading the page
+forgets it. See [the web README](../../web/README.md#ps4-keys).
+
+It rides in the same wasm module, using the mbedTLS that is already there for
+the XTS, CBC and HMAC-SHA256 it needs. Measured with the same toolchain,
+before and after: **982,824 → 1,037,271 bytes, 340,665 → 361,005 gzipped** —
+about 20KB gzipped for the whole of sdtool and the panel's calls.
+
+Checked in a browser against a synthetic save (`apollo_ps4_test --make`): the
+file list and sizes match, a decrypted file comes out at its size, a file
+grown and put back reads back from the rebuilt image — reopened in a fresh
+worker with the original sealed key — with every other file intact, a
+different key file is refused with sdtool's reason, and signing writes the
+account that the panel then reads back.
 
 ## PS1 and PS2 — the `.PSV` container
 

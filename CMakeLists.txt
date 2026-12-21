@@ -349,7 +349,7 @@ target_link_libraries(apollo_psv_test PRIVATE apollo_engine)
 # makes throwaway keys, builds containers with them (key versions 1, 3 and 9),
 # and checks that opening, reading, replacing (same size, grown, shrunk) and
 # rebuilding all agree with sdtool's own verifier. `--corpus DIR KEYS` walks a
-# tree of real sdimg_/.bin pairs with a real key file and checks that every
+# tree of real image/.bin pairs with a real key file and checks that every
 # one opens, verifies, and rebuilds unchanged to itself byte for byte.
 add_executable(apollo_ps4_test core/test_ps4.c)
 target_link_libraries(apollo_ps4_test PRIVATE apollo_engine)

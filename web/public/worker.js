@@ -196,6 +196,7 @@ function savedataOut() {
 
 const pspError = (rc) => M.UTF8ToString(M._apw_psp_error(rc));
 const ps3Error = (rc) => M.UTF8ToString(M._apw_ps3_error(rc));
+const ps4Error = (rc) => M.UTF8ToString(M._apw_ps4_error(rc));
 
 const toHex = (bytes) =>
     [...bytes].map((b) => b.toString(16).padStart(2, '0')).join('').toUpperCase();
@@ -630,6 +631,86 @@ const handlers = {
         } finally {
             M._free(pp); M._free(fp); M._free(ap);
         }
+    },
+
+    /* ---- PS4 encrypted save image -----------------------------------
+     *
+     * SAVEDATA00 (or sdimg_SAVEDATA00) and its sealed key SAVEDATA00.bin. A session on the
+     * wasm side (see apw_ps4_* in apollo_wasm.c): the image is opened once,
+     * files are read out of it and put back into it, and a build hands back
+     * the whole image with every change so far.
+     *
+     * The key file goes in as text and is never handed back. Its buffer is
+     * zeroed before it is freed, here and in the heap: these are a console's
+     * keys and the page has no business leaving them lying in memory.
+     */
+    async ps4Keys({ text }) {
+        await ready();
+        const bytes = new Uint8Array(text);
+        const ptr = alloc(bytes);
+        try {
+            const rc = M._apw_ps4_keys(ptr, bytes.length);
+            if (rc !== 0) return { ok: false, error: ps4Error(rc) };
+            return { ok: true, ...JSON.parse(M.UTF8ToString(M._apw_ps4_keys_json())) };
+        } finally {
+            M.HEAPU8.fill(0, ptr, ptr + bytes.length);
+            M._free(ptr);
+            bytes.fill(0);
+        }
+    },
+
+    async ps4Open({ image, sealed }) {
+        await ready();
+        const i = new Uint8Array(image);
+        const k = new Uint8Array(sealed);
+        const ip = alloc(i), kp = alloc(k);
+        try {
+            const rc = M._apw_ps4_open(ip, i.length, kp, k.length);
+            if (rc !== 0) return { ok: false, error: ps4Error(rc) };
+            return JSON.parse(M.UTF8ToString(M._apw_ps4_info_json()));
+        } finally {
+            M._free(ip); M._free(kp);
+        }
+    },
+
+    async ps4Close() {
+        await ready();
+        M._apw_ps4_close();
+        return { ok: true };
+    },
+
+    async ps4Read({ path }) {
+        await ready();
+        const rc = withCString(path, (p) => M._apw_ps4_read(p));
+        if (rc !== 0) return { ok: false, error: ps4Error(rc) };
+        const name = path.split('/').pop();
+        return { ok: true, files: [{ name, bytes: savedataOut() }] };
+    },
+
+    /* Put one file back, then build: the image comes back with every
+     * replacement made in this session so far. */
+    async ps4Replace({ path, data }) {
+        await ready();
+        const d = new Uint8Array(data);
+        const dp = alloc(d);
+        try {
+            let rc = withCString(path, (p) => M._apw_ps4_replace(p, dp, d.length));
+            if (rc === 0) rc = M._apw_ps4_build();
+            if (rc !== 0) return { ok: false, error: ps4Error(rc) };
+            return { ok: true, files: [{ name: 'image', bytes: savedataOut() }],
+                     info: JSON.parse(M.UTF8ToString(M._apw_ps4_info_json())) };
+        } finally {
+            M._free(dp);
+        }
+    },
+
+    async ps4Sign({ account }) {
+        await ready();
+        let rc = withCString(account || '', (p) => M._apw_ps4_sign(p));
+        if (rc === 0) rc = M._apw_ps4_build();
+        if (rc !== 0) return { ok: false, error: ps4Error(rc) };
+        return { ok: true, files: [{ name: 'image', bytes: savedataOut() }],
+                 info: JSON.parse(M.UTF8ToString(M._apw_ps4_info_json())) };
     },
 
     async ps3Rebind({ pfd, sfo, dhk }) {

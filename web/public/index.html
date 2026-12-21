@@ -206,6 +206,26 @@
       <span class="action-hint">Decrypt &middot; re-encrypt &middot; resign</span>
     </button>
   </section>
+
+  <!-- And the PS4's, which is a different animal: not a file the console
+       wrapped but a whole encrypted filesystem image, with the save's files
+       inside it -- and keys the person has to bring, because none ship. -->
+  <section class="psp-banner" aria-label="PS4 encrypted saves">
+    <div class="psp-banner-text">
+      <h2>Have an encrypted PS4 save?</h2>
+      <p>
+        Exported to USB, a PS4 save is an encrypted image
+        (<code>SAVEDATA00</code>) and its sealed key
+        (<code>SAVEDATA00.bin</code>). Open it to take a file out for the
+        patcher above, then put it back. It needs the PS4&rsquo;s own keys,
+        which you bring as a key file &mdash; they stay in this tab.
+      </p>
+    </div>
+    <button type="button" id="ps4-open" class="psp-banner-go">
+      <span class="action-label">Open the PS4 tool</span>
+      <span class="action-hint">Decrypt &middot; put back &middot; sign</span>
+    </button>
+  </section>
   </section>
 
   <section id="intro">
@@ -407,6 +427,53 @@
   <details id="ps3-log-wrap" class="log-wrap" hidden>
     <summary>Engine output</summary>
     <pre id="ps3-log" class="log"></pre>
+  </details>
+</dialog>
+
+<dialog id="ps4" class="tool-dialog" aria-labelledby="ps4-title">
+  <form method="dialog" class="tool-close-form">
+    <button class="tool-close" value="close" aria-label="Close">&times;</button>
+  </form>
+
+  <div class="tool-head">
+    <div>
+      <h2 id="ps4-title">PS4 encrypted save</h2>
+      <p class="tool-sub">
+        The console&rsquo;s own encryption, around the whole save. Everything
+        runs in this tab, and your key file is never stored or sent anywhere.
+      </p>
+    </div>
+  </div>
+
+  <div id="ps4-busy" class="busy" hidden>
+    <span class="spinner" aria-hidden="true"></span>
+    <span id="ps4-busy-text">Working&hellip;</span>
+  </div>
+
+  <div id="ps4-drop" class="drop" tabindex="0" role="button">
+    <input id="ps4-file" type="file" multiple hidden>
+    <p class="drop-main">Drop your key file, the save image and its <code>.bin</code> here</p>
+    <p class="drop-sub">all three at once, or one at a time &middot; nothing is uploaded</p>
+  </div>
+  <input id="ps4-put-file" type="file" hidden>
+
+  <ul id="ps4-slots" class="slots" hidden></ul>
+
+  <!-- What the image turned out to be: the game, the slot, which keys it
+       took, whose it is, and whether this key file can write it back. -->
+  <div id="ps4-info" class="psp-info" hidden></div>
+
+  <!-- Every file inside, each with its own decrypt and put-back. -->
+  <div id="ps4-files" class="psp-key" hidden></div>
+
+  <div id="ps4-actions" class="actions" hidden></div>
+  <div id="ps4-outputs" class="outputs" hidden></div>
+
+  <p id="ps4-status" class="status" role="status" aria-live="polite"></p>
+
+  <details id="ps4-log-wrap" class="log-wrap" hidden>
+    <summary>Engine output</summary>
+    <pre id="ps4-log" class="log"></pre>
   </details>
 </dialog>
 

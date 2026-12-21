@@ -9,7 +9,7 @@ drive the same `libapollo` engine the console apps use.
 | Front-end | What it is |
 |-----------|------------|
 | [`gui/`](#desktop-gui) | Native desktop app (Dear ImGui + GLFW) for Windows, macOS and Linux — **opens on your saves**: point it at a folder, pick a game by name, patch it. The patch database is bundled offline |
-| [`web/`](web/README.md) | The engine compiled to WebAssembly, running in a browser tab — the patcher, with the patch database searchable in-page and **PSP and PS3 savedata panels** for the consoles' own encryption, plus a **tools page** offering one decrypt / re-encrypt pair per game |
+| [`web/`](web/README.md) | The engine compiled to WebAssembly, running in a browser tab — the patcher, with the patch database searchable in-page and **PSP, PS3 and PS4 savedata panels** for the consoles' own encryption (the PS4's with a key file you bring), plus a **tools page** offering one decrypt / re-encrypt pair per game |
 
 The command-line tools (`patcher`, `dumper`) and the engine itself live in
 [apollo-lib](https://github.com/bucanero/apollo-lib).
@@ -93,7 +93,7 @@ core/     apollo_ctrl.[ch] — stdio-free engine facade, shared by both front-en
                              any patch; vendored from apollo-psp
           ps3/             — the PS3's, the same layer one console up; derived
                              from pfdtool
-          ps4/             — the PS4's encrypted save image (sdimg_ + .bin):
+          ps4/             — the PS4's encrypted save image (+ its .bin):
                              sdtool, vendored, behind pfs_savedata.h
           ps2/             — the PS2's 3D save icon: a textured model and a
                              software rasteriser for it, ported from apollo-ps4
@@ -192,7 +192,7 @@ Targets:
   `--corpus`/`--patch` modes over a folder of real ones
 - `apollo_ps4_test` — the PS4's encrypted save image. Needs no keys or saves:
   it makes throwaway keys and builds containers with them. `--corpus DIR KEYS`
-  walks real `sdimg_`/`.bin` pairs with a real key file, and `--patch` runs the
+  walks real image/`.bin` pairs with a real key file, and `--patch` runs the
   app's whole extract / apply / put back / re-sign chain on one
 - `-DAPOLLO_FONT_FILE=...` ship a different font from the one vendored at
   `gui/assets/fonts/`. See [docs/internals/text.md](docs/internals/text.md)
