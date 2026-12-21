@@ -51,6 +51,7 @@
 #include "sfo.h"         // ...and reading/assigning the PS4/Vita account in one
 #include "png.h"          // ...and the ICON0.PNG beside it
 #include "psvcard.h"     // ...and the .PSV holding a PS1 or PS2 save
+#include "ps4/pfs_savedata.h"  // ...and the PS4's encrypted save image (sdtool)
 #include "mcicon.h"      // ...whose icon has to be rendered, not decoded
 #include "ps2icon.h"     // ...and, for a PS2 save, animated
 #include "ps2render.h"
@@ -157,6 +158,15 @@ struct SaveEntry {
     // which is what `file_sizes` is for -- see entry_file_size().
     bool        container = false;
     std::vector<uint64_t> file_sizes;
+    // ...and a PS4 save still in the console's encryption: `path` is the image
+    // (sdimg_SAVEDATA00), `pfs_sealed` its sealed key (SAVEDATA00.bin), and
+    // `files` are paths INSIDE the image. Also `container`, so everything that
+    // must not stat a file finds out the same way it does for a .PSV; `pfs`
+    // is for the few places the two containers differ. `files` is empty when
+    // the scan had no keys to look inside with.
+    bool        pfs = false;
+    std::string pfs_sealed;
+    uint32_t    pfs_key_ver = 0;     // which content key it needs
     std::string icon;                // ICON0.PNG, if the save has one
     // The PSN account this save is signed to: PS3, PS4 and Vita, the three
     // that have the concept. 16 hex digits either way -- the same 64-bit
@@ -254,6 +264,7 @@ struct AppState {
     // done in the worker, because that walk crosses g_sb.saves -- which
     // scan_collect() reassigns on the UI thread when a folder scan lands.
     std::string         apply_rebuilt_psv;
+    std::string         apply_rebuilt_pfs;   // ...and a PS4 image, for the same reason
 
     // The database patch this target's own location names, or -1. Every title
     // ID in the database is exactly 9 characters and save folders are named
@@ -358,6 +369,27 @@ struct AppState {
         void clear() { *this = PsvCard(); }
     };
     PsvCard psvcard;
+
+    // ---- the PS4's encrypted save image ----------------------------------
+    //
+    // The same shape again, with a cipher on top. A PS4 save copied to USB is
+    // a filesystem IMAGE (sdimg_SAVEDATA00) and the sealed key that opens it
+    // (SAVEDATA00.bin); the file a code addresses is inside. So it is lifted
+    // out to a scratch copy, patched there, and put back -- which re-signs
+    // every hash above it and re-encrypts the image. The sealed key is not
+    // touched and stays valid. See core/ps4/pfs_savedata.h.
+    struct Ps4Pfs {
+        bool        found = false;      // the target came out of an image
+        bool        wrap  = true;       // put it back afterwards
+        std::string image;              // sdimg_...
+        std::string sealed;             // ....bin
+        std::string inner;              // the path inside the image
+        int         index = -1;         // ...and which of save.files it is
+        std::string can_write;          // "" or the keys writing back lacks
+
+        void clear() { *this = Ps4Pfs(); }
+    };
+    Ps4Pfs ps4pfs;
 
     void append_log(const char* line) {
         std::lock_guard<std::mutex> lk(log_mtx);
@@ -1090,6 +1122,83 @@ static bool write_all(const std::string& path, const unsigned char* data, size_t
     return (bool)out;
 }
 
+// ---- the PS4's keys --------------------------------------------------------
+//
+// An encrypted PS4 save opens only with the console's own keys, and none ship
+// with the app: Settings points at a key file the person supplies, in the
+// config.ini format of flatz's pkg_pfs_tool -- what sdtool calls keys.ini.
+// $APOLLO_PS4_KEYS stands in when Settings names none, for --scan and --open.
+//
+// Held as a shared_ptr because the save scan reads them on its own thread
+// while Settings may swap them on this one: the scan keeps the set it started
+// with alive until it is done with it.
+struct Ps4Keys {
+    std::shared_ptr<apfs_keys_t> keys;
+    std::string path;      // the file they came from
+    std::string status;    // what loading it said, for the Settings tab
+};
+static Ps4Keys    g_ps4;
+static std::mutex g_ps4_mtx;
+
+static std::shared_ptr<apfs_keys_t> ps4_keys() {
+    std::lock_guard<std::mutex> lk(g_ps4_mtx);
+    return g_ps4.keys;
+}
+
+static std::string ps4_keys_status() {
+    std::lock_guard<std::mutex> lk(g_ps4_mtx);
+    return g_ps4.status;
+}
+
+static void ps4_keys_load(const std::string& setting) {
+    std::string path = setting;
+    if (path.empty()) {
+        const char* env = getenv("APOLLO_PS4_KEYS");
+        if (env && *env) path = env;
+    }
+
+    std::shared_ptr<apfs_keys_t> keys;
+    std::string status;
+    if (path.empty()) {
+        status = "No key file: encrypted PS4 saves are listed, but cannot be opened.";
+    } else {
+        std::vector<unsigned char> text;
+        if (!read_all(path, text)) {
+            status = "Could not read " + path;
+        } else {
+            apfs_keys_t* k = nullptr;
+            if (apfs_keys_parse(reinterpret_cast<const char*>(text.data()), text.size(), &k) == APFS_OK) {
+                keys.reset(k, apfs_keys_free);
+                char what[256];
+                apfs_keys_describe(k, what, sizeof what);
+                status = std::to_string(apfs_keys_count(k)) + " keys - " + what;
+            } else {
+                status = apfs_last_error();
+            }
+            // Console keys: not left lying in a freed buffer.
+            std::fill(text.begin(), text.end(), 0);
+        }
+    }
+
+    std::lock_guard<std::mutex> lk(g_ps4_mtx);
+    g_ps4.keys   = keys;
+    g_ps4.path   = path;
+    g_ps4.status = status;
+}
+
+// sdtool's own messages -- which files a rebuild updated, warnings about a
+// save another tool made. The scan sets this per thread: forty saves' worth of
+// warnings in the log is noise, and the ones that matter come back at open.
+static thread_local bool t_ps4_quiet = false;
+
+static void ps4_log(int level, const char* msg) {
+    if (t_ps4_quiet) return;
+    std::string line = level >= 3 ? "[!] PS4: " : level == 2 ? "PS4 (warning): " : "PS4: ";
+    // sdtool indents per-file lines for a terminal; the log has its own prefix.
+    while (*msg == ' ') msg++;
+    g_app.append_log((line + msg).c_str());
+}
+
 // ---- settings --------------------------------------------------------------
 //
 // Which console a save is written FOR. Both values change what gets WRITTEN
@@ -1141,6 +1250,9 @@ struct Settings {
     // should not have to tell it again. Set by choosing a folder in the save
     // browser, never typed.
     std::string saves_root;
+    // The PS4 key file, for saves still in the console's encryption. A path,
+    // never the keys themselves: they stay in the person's own file.
+    std::string ps4_keys;
     std::string status;            // what the last save or load had to say
 };
 /*
@@ -1217,7 +1329,7 @@ static void settings_apply() {
 static void settings_load() {
     const std::string path = settings_path();
     std::ifstream in(path);
-    if (!in) { settings_apply(); return; }
+    if (!in) { settings_apply(); ps4_keys_load(""); return; }
 
     std::string line;
     while (std::getline(in, line)) {
@@ -1237,6 +1349,7 @@ static void settings_load() {
         else if (key == "ps4_psid")       snprintf(g_settings.psid_hex, sizeof g_settings.psid_hex, "%s", val.c_str());
         else if (key == "ps4_user_id")    g_settings.ps4_user_id = atoi(val.c_str());
         else if (key == "saves_root")     g_settings.saves_root = val;
+        else if (key == "ps4_keys")       g_settings.ps4_keys = val;
         else if (key == "byte_order")
             /* Named rather than numbered, so the file stays readable and an
              * unrecognised value falls back to the safe one. */
@@ -1246,6 +1359,7 @@ static void settings_load() {
     }
     settings_apply();
     g_saved = g_settings;
+    ps4_keys_load(g_settings.ps4_keys);
 }
 
 // Writes g_saved, never the fields: see the note there.
@@ -1271,6 +1385,7 @@ static bool settings_store() {
         << "ps4_user_id=" << g_saved.ps4_user_id << "\n"
         << "account_id=" << g_saved.account_hex << "\n"
         << "saves_root=" << g_saved.saves_root << "\n"
+        << "ps4_keys=" << g_saved.ps4_keys << "\n"
         << "byte_order=" << (g_saved.byte_order == BYTE_ORDER_BIG    ? "big"
                            : g_saved.byte_order == BYTE_ORDER_LITTLE ? "little"
                                                                      : "auto") << "\n";
@@ -1533,6 +1648,368 @@ static bool psvcard_wrap_target() {
     char msg[512];
     snprintf(msg, sizeof msg, "PSV: %s put back and the container re-signed "
                               "(%zu bytes)", g_app.psvcard.inner.c_str(), wrote_len);
+    g_app.append_log(msg);
+    return true;
+}
+
+// ---- the PS4's encrypted save image -----------------------------------------
+//
+// The .PSV's shape with a cipher on top: lift one file out of the image to a
+// scratch copy, let everything else treat it as an ordinary file, and put it
+// back -- which is where the re-signing and re-encryption happen. All of the
+// format is core/ps4/pfs_savedata.h; this is files and folders.
+//
+
+static bool ends_with_ci(const std::string& name, const char* ext);   // below
+
+// How large an image the SCAN will look inside. Reading param.sfo is lazy and
+// costs a few blocks, but the whole file still has to be read off the disk
+// first, and a folder of 1 GB Minecraft worlds would stall the list for it.
+// Bigger ones are listed by their folder's title ID and looked inside at open.
+static const uintmax_t PFS_SCAN_MAX = 256u << 20;
+
+// One scratch folder per image, under the same cache as the .PSV copies,
+// named by a hash of the image's path: every save of one game has a slot
+// called SAVEDATA00, and they must not overwrite each other's files.
+static std::string pfs_scratch_dir(const std::string& image) {
+    const char* cache = patchdb_cache_dir();
+    if (!cache) return std::string();
+
+    char tag[24];
+    snprintf(tag, sizeof tag, "%016llx",
+             (unsigned long long)std::hash<std::string>{}(image));
+    std::error_code ec;
+    const fs::path dir = fs::path(cache) / "ps4" / tag;
+    fs::create_directories(dir, ec);
+    return ec ? std::string() : dir.string();
+}
+
+// ...and where one inner file goes in it, keeping its subfolders so two files
+// of the same name in different folders stay apart. Each component is checked
+// even though the image's own listing already refuses separators in names:
+// the path is about to be written to, and it came out of somebody's file.
+static std::string pfs_scratch_path(const std::string& image, const std::string& inner) {
+    const std::string dir = pfs_scratch_dir(image);
+    if (dir.empty()) return dir;
+
+    fs::path out(dir);
+    size_t i = 0;
+    while (i <= inner.size()) {
+        size_t j = inner.find('/', i);
+        if (j == std::string::npos) j = inner.size();
+        std::string part = inner.substr(i, j - i);
+        for (char& c : part)
+            if (c == '\\' || c == ':') c = '_';
+        if (part.empty() || part == "." || part == "..") return std::string();
+        out /= part;
+        i = j + 1;
+    }
+    std::error_code ec;
+    fs::create_directories(out.parent_path(), ec);
+    return ec ? std::string() : out.string();
+}
+
+// Read an image and its sealed key and open them. `why` is what went wrong, in
+// the words sdtool used ("header hash does not match: wrong content key...").
+// The two buffers are handed back on request, for apfs_need_keys().
+static bool pfs_load(const std::string& image, const std::string& sealed, int flags,
+                     const std::shared_ptr<apfs_keys_t>& keys, apfs_t** out, std::string& why,
+                     std::vector<unsigned char>* img_out = nullptr,
+                     std::vector<unsigned char>* sk_out = nullptr) {
+    *out = nullptr;
+    if (!keys) {
+        why = "no PS4 key file is set (Settings > PS4)";
+        return false;
+    }
+    std::vector<unsigned char> img, sk;
+    if (!read_all(image, img) || !read_all(sealed, sk)) {
+        why = std::string("could not read ") + base_name(image) + " or " + base_name(sealed);
+        return false;
+    }
+    const int rc = apfs_open(keys.get(), img.data(), img.size(), sk.data(), sk.size(), flags, out);
+    if (rc != APFS_OK) {
+        why = apfs_last_error();
+        if (why.empty()) why = apfs_strerror(rc);
+        return false;
+    }
+    if (img_out) img_out->swap(img);
+    if (sk_out)  sk_out->swap(sk);
+    return true;
+}
+
+// Write `data` over `path` by way of a temporary, as the .PSV is: a partly
+// written image is not a save at all.
+static bool replace_whole_file(const std::string& path, const unsigned char* data, size_t len) {
+    const std::string tmp = path + ".tmp";
+    if (!write_all(tmp, data, len)) {
+        std::error_code ec;
+        fs::remove(tmp, ec);
+        return false;
+    }
+    std::error_code ec;
+    fs::rename(tmp, path, ec);
+    if (ec) {
+        fs::copy_file(tmp, path, fs::copy_options::overwrite_existing, ec);
+        std::error_code rm;
+        fs::remove(tmp, rm);
+        if (ec) return false;
+    }
+    return true;
+}
+
+// What is inside an image: its files, the game param.sfo names, the account,
+// and the icon (lifted out to the scratch folder, where icon_load() can read
+// it like any other save's). Lazy, so it costs the blocks it reads.
+static bool pfs_fill(SaveEntry& out, const std::shared_ptr<apfs_keys_t>& keys, std::string& why) {
+    apfs_t* a = nullptr;
+    if (!pfs_load(out.path, out.pfs_sealed, APFS_OPEN_LAZY, keys, &a, why)) return false;
+
+    // sce_sys/ is the console's metadata -- never the target, and left out of
+    // a decrypted PS4 save's list for the same reason (see collect_files).
+    std::vector<std::pair<std::string, uint64_t>> files;
+    for (int i = 0; i < apfs_file_count(a); i++) {
+        apfs_file_t f;
+        if (apfs_file_at(a, i, &f) != APFS_OK || strncmp(f.path, "sce_sys/", 8) == 0) continue;
+        files.emplace_back(f.path, f.size);
+    }
+    std::sort(files.begin(), files.end());
+    out.files.clear();
+    out.file_sizes.clear();
+    for (const auto& f : files) {
+        out.files.push_back(f.first);
+        out.file_sizes.push_back(f.second);
+    }
+
+    // The largest, as for a decrypted PS4 save: no list names the save.
+    out.suggest = -1;
+    out.suggest_listed = false;
+    for (size_t i = 0; i < out.files.size(); i++)
+        if (out.suggest < 0 || out.file_sizes[i] > out.file_sizes[size_t(out.suggest)])
+            out.suggest = int(i);
+
+    uint8_t* sfo = nullptr;
+    size_t sfo_len = 0;
+    if (apfs_read(a, "sce_sys/param.sfo", &sfo, &sfo_len) == APFS_OK) {
+        asave_info_t info;
+        if (asave_identify(sfo, sfo_len, ASAVE_AT_SCE, 0, &info) == ASAVE_OK &&
+            info.platform == ASAVE_PS4) {
+            out.name   = info.name;
+            out.detail = info.detail;
+            if (info.title_id[0]) out.title_id = info.title_id;
+        }
+        uint64_t id = 0;
+        if (asfo_account_id(sfo, sfo_len, &id) == ASFO_OK && id) {
+            char hex[17];
+            snprintf(hex, sizeof hex, "%016llx", (unsigned long long)id);
+            out.account = hex;
+        } else {
+            out.account.clear();
+        }
+        apfs_free(sfo);
+    }
+
+    uint8_t* png = nullptr;
+    size_t png_len = 0;
+    if (apfs_read(a, "sce_sys/icon0.png", &png, &png_len) == APFS_OK) {
+        const std::string at = pfs_scratch_path(out.path, "sce_sys/icon0.png");
+        if (!at.empty() && write_all(at, png, png_len)) out.icon = at;
+        apfs_free(png);
+    }
+    apfs_close(a);
+    return true;
+}
+
+// A title ID as a PS4 names one: CUSA00242, PLAS10001. The USB export files
+// saves under PS4/SAVEDATA/<user>/<title ID>/, so the folder says which game
+// before anything is decrypted.
+static bool looks_like_title_id(const std::string& s) {
+    if (s.size() != 9) return false;
+    for (size_t i = 0; i < 9; i++) {
+        const char c = s[i];
+        if (i < 4 ? !(c >= 'A' && c <= 'Z') : !(c >= '0' && c <= '9')) return false;
+    }
+    return true;
+}
+
+//
+// Is this image, with this sealed key, a PS4 save? Both are recognised without
+// keys -- "pfsSKKey", and the PFS magic in the image's plaintext block 0 -- so
+// a save is listed whether or not it can be opened. With keys it is looked
+// inside, which is where its name, its files and its icon come from.
+//
+static bool examine_pfs(const fs::path& image, const fs::path& sealed, SaveEntry& out) {
+    std::vector<unsigned char> sk;
+    if (!read_all(sealed.string(), sk) || !apfs_is_sealed_key(sk.data(), sk.size()))
+        return false;
+
+    unsigned char hdr[APFS_HEADER_LEN];
+    {
+        std::ifstream in(image, std::ios::binary);
+        if (!in.read(reinterpret_cast<char*>(hdr), sizeof hdr)) return false;
+    }
+    apfs_header_t h;
+    if (apfs_header(hdr, sizeof hdr, &h) != APFS_OK) return false;
+
+    std::string stem = sealed.filename().string();
+    stem.resize(stem.size() - 4);   // ".bin"
+
+    out.path        = image.string();
+    out.pfs_sealed  = sealed.string();
+    out.dir_name    = stem;
+    out.platform    = asave_platform_name(ASAVE_PS4);
+    out.platform_id = ASAVE_PS4;
+    out.encrypted   = true;
+    out.container   = true;
+    out.pfs         = true;
+    out.pfs_key_ver = h.key_ver;
+    const std::string parent = image.parent_path().filename().string();
+    if (looks_like_title_id(parent)) out.title_id = parent;
+
+    const std::shared_ptr<apfs_keys_t> keys = ps4_keys();
+    std::string why;
+    bool looked = false;
+    if (keys) {
+        std::error_code ec;
+        const uintmax_t size = fs::file_size(image, ec);
+        if (!ec && size <= PFS_SCAN_MAX) looked = pfs_fill(out, keys, why);
+    }
+    if (!looked)
+        out.detail = !keys ? "encrypted - needs PS4 keys"
+                   : why.empty() ? "encrypted" : "encrypted - the keys do not open it";
+    return true;
+}
+
+// Given either half of a pair -- the image or its sealed key -- find both.
+static bool pfs_find_pair(const fs::path& any, fs::path& image, fs::path& sealed) {
+    std::error_code ec;
+    const std::string leaf = any.filename().string();
+    char other[512];
+
+    if (ends_with_ci(leaf, ".bin") && fs::file_size(any, ec) == APFS_SEALED_KEY_LEN && !ec) {
+        for (int cand = 0; cand < 2; cand++) {
+            if (apfs_image_name(leaf.c_str(), cand, other, sizeof other) != APFS_OK) break;
+            const fs::path p = any.parent_path() / other;
+            if (fs::is_regular_file(p, ec)) { image = p; sealed = any; return true; }
+        }
+        return false;
+    }
+    if (apfs_sealed_key_name(leaf.c_str(), other, sizeof other) != APFS_OK) return false;
+    const fs::path p = any.parent_path() / other;
+    if (!fs::is_regular_file(p, ec)) return false;
+    image = any;
+    sealed = p;
+    return true;
+}
+
+// Lift one file out of the image to its scratch copy. Like psvcard_extract(),
+// fills `st` rather than g_app.ps4pfs, because adopt_target() clears that.
+static bool pfs_extract(const SaveEntry& save, int index, std::string& out_path,
+                        AppState::Ps4Pfs& st) {
+    const std::string& inner = save.files[size_t(index)];
+    std::vector<unsigned char> img, sk;
+    apfs_t* a = nullptr;
+    std::string why;
+
+    if (!pfs_load(save.path, save.pfs_sealed, APFS_OPEN_LAZY, ps4_keys(), &a, why, &img, &sk)) {
+        g_app.append_log(("[!] PS4: " + save.dir_name + " would not open: " + why).c_str());
+        return false;
+    }
+
+    uint8_t* data = nullptr;
+    size_t len = 0;
+    const int rc = apfs_read(a, inner.c_str(), &data, &len);
+    if (rc != APFS_OK) {
+        g_app.append_log(("[!] PS4: could not read " + inner + ": " + apfs_strerror(rc)).c_str());
+        apfs_close(a);
+        return false;
+    }
+    const std::string scratch = pfs_scratch_path(save.path, inner);
+    const bool wrote = !scratch.empty() && write_all(scratch, data, len);
+    apfs_free(data);
+
+    // Writing back takes more keys than reading. Said now, before a single
+    // code has run against a file that could not then be put back.
+    char missing[256] = "";
+    apfs_need_keys(ps4_keys().get(), img.data(), img.size(), sk.data(), sk.size(), 1,
+                   missing, sizeof missing);
+    const apfs_header_t h = *apfs_info(a);
+    const int rev = apfs_sealed_revision(a);
+    apfs_close(a);
+
+    if (!wrote) {
+        g_app.append_log("[!] PS4: could not write the extracted file");
+        return false;
+    }
+
+    st.clear();
+    st.found     = true;
+    st.image     = save.path;
+    st.sealed    = save.pfs_sealed;
+    st.inner     = inner;
+    st.index     = index;
+    st.can_write = missing;
+
+    char msg[640];
+    snprintf(msg, sizeof msg, "PS4: extracted %s (%zu bytes) from %s (key version %u, "
+                              "sealed key revision %d)",
+             inner.c_str(), len, base_name(save.path), h.key_ver, rev);
+    g_app.append_log(msg);
+    if (missing[0])
+        g_app.append_log((std::string("[!] PS4: the key file has no ") + missing
+                          + ", so this save can be read but not written back").c_str());
+
+    out_path = scratch;
+    return true;
+}
+
+// Replace one file inside an image and write the rebuilt image over it.
+static bool pfs_put_file(const std::string& image, const std::string& sealed,
+                         const std::string& inner, const std::vector<unsigned char>& data,
+                         std::string& why, size_t* wrote_len = nullptr) {
+    apfs_t* a = nullptr;
+    if (!pfs_load(image, sealed, 0, ps4_keys(), &a, why)) return false;
+
+    uint8_t* out = nullptr;
+    size_t out_len = 0;
+    int rc = apfs_replace(a, inner.c_str(), data.data(), data.size());
+    if (rc == APFS_OK) rc = apfs_build(a, &out, &out_len);
+    if (rc != APFS_OK) {
+        why = apfs_last_error();
+        if (why.empty()) why = apfs_strerror(rc);
+        apfs_close(a);
+        return false;
+    }
+    apfs_close(a);
+
+    const bool ok = replace_whole_file(image, out, out_len);
+    apfs_free(out);
+    if (!ok) {
+        why = "could not replace " + image;
+        return false;
+    }
+    if (wrote_len) *wrote_len = out_len;
+    return true;
+}
+
+// ...and the target in particular, after the codes have run.
+static bool pfs_wrap_target() {
+    std::vector<unsigned char> patched;
+    if (!read_all(g_app.target_path, patched)) {
+        g_app.append_log("[!] PS4: could not read the patched file");
+        return false;
+    }
+    std::string why;
+    size_t wrote = 0;
+    if (!pfs_put_file(g_app.ps4pfs.image, g_app.ps4pfs.sealed, g_app.ps4pfs.inner,
+                      patched, why, &wrote)) {
+        g_app.append_log(("[!] PS4: " + g_app.ps4pfs.inner + " could not be put back: "
+                          + why).c_str());
+        return false;
+    }
+    char msg[640];
+    snprintf(msg, sizeof msg, "PS4: %s put back; %s re-signed and re-encrypted (%zu bytes, "
+                              "sealed key unchanged)",
+             g_app.ps4pfs.inner.c_str(), base_name(g_app.ps4pfs.image), wrote);
     g_app.append_log(msg);
     return true;
 }
@@ -2244,8 +2721,27 @@ static bool sfo_account_resign() {
         return false;
     }
 
-    const std::string path = (fs::path(g_app.save.path) / "sce_sys" / "param.sfo").string();
-    if (!read_all(path, sfo)) {
+    // A PS4 save still in its encryption keeps param.sfo inside the image:
+    // read out of it here, and written back below by rebuilding the image.
+    const bool in_image = g_app.save.pfs;
+    const std::string path = in_image
+        ? g_app.save.path + " (sce_sys/param.sfo)"
+        : (fs::path(g_app.save.path) / "sce_sys" / "param.sfo").string();
+    if (in_image) {
+        apfs_t* a = nullptr;
+        std::string why;
+        uint8_t* data = nullptr;
+        size_t len = 0;
+        if (!pfs_load(g_app.save.path, g_app.save.pfs_sealed, APFS_OPEN_LAZY, ps4_keys(), &a, why) ||
+            apfs_read(a, "sce_sys/param.sfo", &data, &len) != APFS_OK) {
+            g_app.append_log(("[!] Could not read " + path + ": " + why).c_str());
+            apfs_close(a);
+            return false;
+        }
+        sfo.assign(data, data + len);
+        apfs_free(data);
+        apfs_close(a);
+    } else if (!read_all(path, sfo)) {
         g_app.append_log(("[!] Could not read " + path).c_str());
         return false;
     }
@@ -2290,7 +2786,13 @@ static bool sfo_account_resign() {
                                               (uint32_t)g_saved.ps4_user_id) == ASFO_OK;
     }
 
-    if (!write_all(path, sfo.data(), sfo.size())) {
+    if (in_image) {
+        std::string why;
+        if (!pfs_put_file(g_app.save.path, g_app.save.pfs_sealed, "sce_sys/param.sfo", sfo, why)) {
+            g_app.append_log(("[!] Could not write " + path + ": " + why).c_str());
+            return false;
+        }
+    } else if (!write_all(path, sfo.data(), sfo.size())) {
         g_app.append_log(("[!] Could not write " + path).c_str());
         return false;
     }
@@ -2562,6 +3064,8 @@ static void load_patch_from_db(int index);
 // list, same name.
 static bool examine(const fs::path& dir, SaveEntry& out);
 static bool examine_psvcard(const fs::path& file, SaveEntry& out);
+static bool examine_pfs(const fs::path& image, const fs::path& sealed, SaveEntry& out);
+static bool pfs_find_pair(const fs::path& any, fs::path& image, fs::path& sealed);
 static void resolve_patches(std::vector<SaveEntry>& saves);
 static void commit_open_save(const SaveEntry& save);
 
@@ -2580,6 +3084,7 @@ static void adopt_target(const std::string& path, const std::string& title_hint 
     // one save's data inside another save's file. open_file_path() re-arms it
     // immediately afterwards for a target that really did come out of one.
     g_app.psvcard.clear();
+    g_app.ps4pfs.clear();
 
     // Look around the new target for the metadata that lists it, so a save the
     // console encrypted announces itself instead of having to be declared. Only
@@ -2679,6 +3184,24 @@ static void open_path(const std::string& path) {
         g_app.append_log(("[!] " + path + " ends in .PSV but is not a PS1 or PS2 "
                           "save container - opening it as a plain file "
                           "instead.").c_str());
+    }
+
+    //
+    // A PS4 save still in the console's encryption: an image and the sealed
+    // key beside it, either of which can be the one dropped. Taken through
+    // the scan's own identification, like a .PSV. Recognised by content
+    // (the sealed key's magic, the image's PFS header), so a file that merely
+    // has a .bin beside it is not mistaken for one.
+    //
+    {
+        fs::path image, sealed;
+        SaveEntry found;
+        if (pfs_find_pair(fs::path(path), image, sealed) && examine_pfs(image, sealed, found)) {
+            std::vector<SaveEntry> one{ found };
+            resolve_patches(one);
+            commit_open_save(one.front());
+            return;
+        }
     }
 
     // A loose file. There is no save behind it, so the patcher screen shows
@@ -2807,6 +3330,27 @@ static void note_container_rebuilt(const std::string& psvcard_path)
     if (g_app.has_save && g_app.save.path == psvcard_path) refresh(g_app.save);
     for (SaveEntry& e : g_sb.saves)
         if (e.path == psvcard_path) { refresh(e); break; }
+}
+
+/*
+ * ...and a PS4 image. Only the one file that went back in can have changed
+ * size, and its scratch copy holds exactly what is in the image now.
+ */
+static void note_pfs_rebuilt(const std::string& image)
+{
+    if (!g_app.ps4pfs.found || g_app.ps4pfs.image != image) return;
+    std::error_code ec;
+    const uintmax_t n = fs::file_size(g_app.target_path, ec);
+    if (ec) return;
+
+    const std::string inner = g_app.ps4pfs.inner;
+    auto refresh = [&](SaveEntry& e) {
+        for (size_t i = 0; i < e.files.size() && i < e.file_sizes.size(); i++)
+            if (e.files[i] == inner) e.file_sizes[i] = uint64_t(n);
+    };
+    if (g_app.has_save && g_app.save.path == image) refresh(g_app.save);
+    for (SaveEntry& e : g_sb.saves)
+        if (e.path == image) { refresh(e); break; }
 }
 
 // How deep to go looking, and how much to look at. A PS3's savedata sits five
@@ -3135,6 +3679,20 @@ static void scan_walk(const fs::path& dir, int depth, std::vector<SaveEntry>& ou
             SaveEntry found;
             if (examine_psvcard(e.path(), found))
                 out.push_back(std::move(found));
+        }
+
+        // A PS4 save still in the console's encryption is a FILE too -- two of
+        // them. Found by its sealed key, which is small and exactly 96 bytes,
+        // so the walk reads nothing it does not have to; the image beside it
+        // is what gets listed.
+        else if (e.is_regular_file(ec) && ends_with_ci(leaf, ".bin") &&
+                 e.file_size(ec) == APFS_SEALED_KEY_LEN) {
+            fs::path image, sealed;
+            SaveEntry found;
+            t_ps4_quiet = true;
+            if (pfs_find_pair(e.path(), image, sealed) && examine_pfs(image, sealed, found))
+                out.push_back(std::move(found));
+            t_ps4_quiet = false;
         }
     }
 }
@@ -3677,8 +4235,8 @@ static void icon_load_container(const SaveEntry& save) {
 }
 
 static void icon_load_for(const SaveEntry& save) {
-    if (save.container) icon_load_container(save);
-    else                icon_load(save.icon);
+    if (save.container && !save.pfs) icon_load_container(save);
+    else                             icon_load(save.icon);   // a PS4 image's is lifted out
 
     //
     // A model is re-posed every frame, whether or not it morphs: EVERY icon
@@ -3791,8 +4349,9 @@ static std::string patch_wants_other_file(const SaveEntry& save, const std::stri
 // way this fails -- an ordinary save's file is simply the path joined.
 //
 static std::string open_file_path(const SaveEntry& save, int file_index,
-                                  AppState::PsvCard& st) {
+                                  AppState::PsvCard& st, AppState::Ps4Pfs& pst) {
     st.clear();
+    pst.clear();
     if (file_index < 0 || file_index >= int(save.files.size()))
         return std::string();
 
@@ -3800,7 +4359,8 @@ static std::string open_file_path(const SaveEntry& save, int file_index,
         return (fs::path(save.path) / save.files[size_t(file_index)]).string();
 
     std::string extracted;
-    if (!psvcard_extract(save, file_index, extracted, st))
+    if (save.pfs ? !pfs_extract(save, file_index, extracted, pst)
+                 : !psvcard_extract(save, file_index, extracted, st))
         return std::string();
     return extracted;
 }
@@ -3809,11 +4369,13 @@ static std::string open_file_path(const SaveEntry& save, int file_index,
 // files, and remember the container it came out of if it came out of one.
 static bool adopt_save_file(const SaveEntry& save, int file_index) {
     AppState::PsvCard st;
-    const std::string path = open_file_path(save, file_index, st);
+    AppState::Ps4Pfs  pst;
+    const std::string path = open_file_path(save, file_index, st, pst);
     if (path.empty()) return false;
 
-    adopt_target(path, save.title_id);   // clears g_app.psvcard
+    adopt_target(path, save.title_id);   // clears g_app.psvcard and ps4pfs
     g_app.psvcard = st;                      // ...and this puts back what applies
+    g_app.ps4pfs  = pst;
     return true;
 }
 
@@ -3904,7 +4466,11 @@ static void apply_run() {
     // would leave the actual save unprotected while the checkbox said
     // otherwise, which is worse than not offering a backup at all.
     //
-    const std::string backup_of = g_app.psvcard.found ? g_app.psvcard.path : g_app.target_path;
+    // The same for a PS4 image: what gets rewritten is sdimg_..., never its
+    // sealed key, which a rebuild leaves valid and untouched.
+    const std::string backup_of = g_app.psvcard.found ? g_app.psvcard.path
+                                : g_app.ps4pfs.found  ? g_app.ps4pfs.image
+                                                      : g_app.target_path;
 
     if (g_app.backup && target) {
         apply_stage("Backing up the target file...");
@@ -3958,6 +4524,21 @@ static void apply_run() {
     // Not mutually exclusive with the above in principle, but no console ever
     // encrypted a memory-card save, so in practice it never coincides.
     const bool container = g_app.psvcard.found && g_app.psvcard.wrap && target;
+
+    // A PS4 save whose target was lifted out of its encrypted image. Checked
+    // BEFORE any code runs: a save that cannot be written back would leave
+    // the codes' work stranded in a scratch copy nobody can see.
+    const bool pfsbox = g_app.ps4pfs.found && g_app.ps4pfs.wrap && target;
+    if (pfsbox && !ps4_keys()) {
+        g_app.apply_msg = "This is an encrypted PS4 save and no PS4 key file is set, so "
+                          "nothing was patched.\nChoose one under Settings > PS4.";
+        return;
+    }
+    if (pfsbox && !g_app.ps4pfs.can_write.empty()) {
+        g_app.apply_msg = "This PS4 save can be read but not written back: the key file "
+                          "has no " + g_app.ps4pfs.can_write + ".\nNothing was patched.";
+        return;
+    }
 
     if (native) {
         apply_stage(std::string("Removing the ") + console + "'s own encryption...");
@@ -4020,11 +4601,27 @@ static void apply_run() {
         else g_app.apply_rebuilt_psv = g_app.psvcard.path;   // see apply_collect()
     }
 
+    // ...and the same for a PS4 image, which is where the re-signing and the
+    // re-encryption happen. Without it the patched file sits in the scratch
+    // folder and the save on disk is exactly what it was.
+    bool resealed = true;
+    if (pfsbox) {
+        apply_stage("Re-signing and re-encrypting the PS4 save...");
+        g_app.append_log("=== Putting the file back into the encrypted PS4 save");
+        resealed = pfs_wrap_target();
+        if (!resealed) errors++;
+        else g_app.apply_rebuilt_pfs = g_app.ps4pfs.image;   // see apply_collect()
+    }
+
     // Result pop-up message.
     char msg[320];
     if (errors == 0) {
         char tail[224] = "";
-        if (native)
+        if (pfsbox)
+            snprintf(tail, sizeof tail,
+                     "\n%s was put back into the encrypted save, which was "
+                     "re-signed and re-encrypted.", g_app.ps4pfs.inner.c_str());
+        else if (native)
             snprintf(tail, sizeof tail,
                      "\nThe %s layer was taken off and put back, and %s was "
                      "rewritten with it.", console, meta);
@@ -4034,6 +4631,11 @@ static void apply_run() {
                      "rebuilt and re-signed.", g_app.psvcard.inner.c_str());
         snprintf(msg, sizeof msg, "All done — %d code(s) applied successfully.%s",
                  applied, tail);
+    } else if (pfsbox && !resealed) {
+        g_app.apply_want_log = true;
+        snprintf(msg, sizeof msg,
+                 "The patched file could not be put back into the encrypted PS4 save, "
+                 "so the save on disk is UNCHANGED.\nCheck the log for details.");
     } else if (container && !reboxed) {
         g_app.apply_want_log = true;
         snprintf(msg, sizeof msg,
@@ -4062,6 +4664,7 @@ static void apply_selected() {
 
     g_app.apply_want_log  = false;
     g_app.apply_rebuilt_psv.clear();
+    g_app.apply_rebuilt_pfs.clear();
     g_app.apply_finished  = false;
     g_app.apply_step      = 0;
     g_app.apply_steps     = 0;
@@ -4087,6 +4690,10 @@ static void apply_collect() {
     if (!g_app.apply_rebuilt_psv.empty()) {
         note_container_rebuilt(g_app.apply_rebuilt_psv);
         g_app.apply_rebuilt_psv.clear();
+    }
+    if (!g_app.apply_rebuilt_pfs.empty()) {
+        note_pfs_rebuilt(g_app.apply_rebuilt_pfs);
+        g_app.apply_rebuilt_pfs.clear();
     }
 }
 
@@ -4122,6 +4729,7 @@ static bool g_pending_target = false;
 static bool g_pending_save_patch = false;
 static bool g_pending_psp_key = false;
 static bool g_pending_saves_root = false;
+static bool g_pending_ps4_keys = false;
 static void do_open_patch()    { g_pending_open = true; }
 static void do_choose_target() { g_pending_target = true; }
 static void do_save_patch()    { g_pending_save_patch = true; }
@@ -4212,6 +4820,25 @@ static void process_pending_dialogs() {
                 g_app.psp.key_note = apsp_strerror(rc);
                 g_app.append_log((std::string("[!] PSP key file: ") + apsp_strerror(rc)
                                   + " (expected SGKeyDumper's 16 bytes or SGDeemer's 1536)").c_str());
+            }
+        }
+    }
+    if (g_pending_ps4_keys) {
+        g_pending_ps4_keys = false;
+        std::string p = pick_file(nullptr);
+        if (!p.empty()) {
+            // Committed at once, like the saves folder: there is nothing
+            // half-typed about a path a dialog handed back, and a key file
+            // that will not load says so on the tab rather than being kept.
+            ps4_keys_load(p);
+            if (ps4_keys()) {
+                g_settings.ps4_keys = g_saved.ps4_keys = p;
+                settings_store();
+                g_app.append_log(("PS4 keys: " + ps4_keys_status()).c_str());
+            } else {
+                g_app.append_log(("[!] PS4 keys: " + ps4_keys_status()).c_str());
+                ps4_keys_load(g_saved.ps4_keys);   // keep what worked before
+                g_settings.status = "That key file did not load - see the log.";
             }
         }
     }
@@ -4882,8 +5509,33 @@ static int count_edited() {
     return n;
 }
 
-static void commit_open_save(const SaveEntry& save) {
-    const bool same = g_app.has_save && g_app.save.path == save.path;
+static void commit_open_save(const SaveEntry& save_in) {
+    const bool same = g_app.has_save && g_app.save.path == save_in.path;
+
+    //
+    // A PS4 image the scan did not look inside -- no keys then, or too large
+    // to read during a scan -- is looked inside now. Its title ID and name may
+    // only become known here, so the patch lookup runs again with them, and
+    // the list's own copy is brought up to date.
+    //
+    SaveEntry save = save_in;
+    if (save.pfs && save.files.empty()) {
+        std::string why;
+        if (pfs_fill(save, ps4_keys(), why)) {
+            save.detail.clear();
+            std::vector<SaveEntry> one{ save };
+            resolve_patches(one);
+            save = one.front();
+            for (SaveEntry& e : g_sb.saves)
+                if (e.path == save.path) { e = save; break; }
+            // The list was filtered against the old name.
+            g_sb.refilter = true;
+        } else {
+            g_app.append_log(("[!] PS4: " + save.dir_name + " is encrypted and would not "
+                              "open: " + why).c_str());
+            g_app.show_log = true;
+        }
+    }
 
     // Copied, not referenced: a rescan rebuilds and re-sorts the browser's
     // list, and the patcher screen has to go on describing the save it was
@@ -4901,6 +5553,7 @@ static void commit_open_save(const SaveEntry& save) {
         g_app.psp.clear();
         g_app.ps3.clear();
         g_app.psvcard.clear();
+        g_app.ps4pfs.clear();
         // ...and the match belongs to that other file. Re-running the
         // detection against an empty target is what clears it.
         detect_patch_for_target();
@@ -4944,6 +5597,8 @@ static int current_target_index() {
     // A container's files are not on disk, so the target is a scratch copy and
     // the path does not contain the save's own. What identifies it there is
     // which file was lifted out, which psvcard_extract() recorded.
+    if (g_app.save.pfs)
+        return g_app.ps4pfs.found ? g_app.ps4pfs.index : -1;
     if (g_app.save.container)
         return g_app.psvcard.found ? g_app.psvcard.index : -1;
 
@@ -5289,6 +5944,61 @@ static void draw_psp_section() {
     ImGui::Spacing();
 }
 
+//
+// The PS4 encrypted-save section. Shown for any save that is still an image,
+// opened or not, because this is where "why can't I patch this one" gets
+// answered: no key file, or one that can read the save but not sign it.
+//
+static void draw_ps4_section() {
+    if (!g_app.has_save || !g_app.save.pfs) return;
+    const SaveEntry& s = g_app.save;
+
+    ImGui::Spacing();
+    ImGui::SeparatorText("PS4 encrypted save");
+    ImGui::TextDisabled("%s, opened with %s - content key version %u",
+                        base_name(s.path), base_name(s.pfs_sealed), s.pfs_key_ver);
+
+    if (!ps4_keys()) {
+        ImGui::TextColored(ImVec4(0.95f, 0.65f, 0.35f, 1.0f),
+                           "No PS4 key file is set, so this save cannot be opened.");
+        ImGui::SameLine();
+        if (ImGui::SmallButton("Settings...##ps4")) g_want_settings = true;
+        ImGui::Spacing();
+        return;
+    }
+    if (!g_app.ps4pfs.found) { ImGui::Spacing(); return; }
+
+    ImGui::Checkbox("Put the patched file back into the encrypted save after patching##ps4",
+                    &g_app.ps4pfs.wrap);
+    if (ImGui::IsItemHovered())
+        ImGui::SetTooltip("The file being patched is a copy lifted out of the save image.\n"
+                          "Putting it back re-signs every hash above it and re-encrypts\n"
+                          "the image; the sealed key (.bin) is not touched and stays valid.\n"
+                          "Untick to patch the copy only.");
+
+    const bool can_write = g_app.ps4pfs.can_write.empty();
+    if (!can_write)
+        ImGui::TextColored(ImVec4(0.95f, 0.65f, 0.35f, 1.0f),
+                           "The key file has no %s: this save can be read but not written back.",
+                           g_app.ps4pfs.can_write.c_str());
+
+    ImGui::BeginDisabled(!can_write);
+    if (ImGui::Button("Write back now##ps4")) {
+        if (g_app.backup && backup_file(g_app.ps4pfs.image))
+            g_app.append_log(("Backup written: " + g_app.ps4pfs.image + ".bak").c_str());
+        const bool ok = pfs_wrap_target();
+        if (ok) note_pfs_rebuilt(g_app.ps4pfs.image);
+        report_action("Write back now", ok,
+                      "The file was put back into the encrypted save, which was "
+                      "re-signed and re-encrypted.");
+    }
+    if (ImGui::IsItemHovered())
+        ImGui::SetTooltip("Put the file back as it is now - after editing it in the\n"
+                          "hex editor, say - without running any codes.");
+    ImGui::EndDisabled();
+    ImGui::Spacing();
+}
+
 // The PS3 savedata section, shown on the same terms as the PSP one above: only
 // when ps3_detect() found a PARAM.PFD beside the target that lists it.
 static void draw_ps3_section() {
@@ -5563,6 +6273,38 @@ static void draw_settings_window() {
                  "first. Fill these in and signing a save writes them too, which is "
                  "what apollo-ps4 does on the console itself. The user ID is that "
                  "console's local user number; 0 leaves whatever the save says.");
+
+            // The key file, for saves still in the console's encryption.
+            // Not like the fields above: it changes what can be READ.
+            ImGui::Spacing();
+            ImGui::Separator();
+            ImGui::Spacing();
+            ImGui::TextUnformatted("Key file, for encrypted saves");
+            ImGui::TextDisabled("%s", g_settings.ps4_keys.empty()
+                                          ? (getenv("APOLLO_PS4_KEYS") ? "(from $APOLLO_PS4_KEYS)"
+                                                                       : "(none)")
+                                          : g_settings.ps4_keys.c_str());
+            if (ImGui::SmallButton("Choose...##ps4keys")) g_pending_ps4_keys = true;
+            if (!g_settings.ps4_keys.empty()) {
+                ImGui::SameLine();
+                if (ImGui::SmallButton("Forget##ps4keys")) {
+                    g_settings.ps4_keys.clear();
+                    g_saved.ps4_keys.clear();
+                    settings_store();
+                    ps4_keys_load("");
+                }
+            }
+            {
+                const bool have = ps4_keys() != nullptr;
+                ImGui::TextColored(have ? ImVec4(0.45f, 0.85f, 0.55f, 1.0f)
+                                        : ImVec4(0.95f, 0.65f, 0.35f, 1.0f),
+                                   "%s", ps4_keys_status().c_str());
+            }
+            hint("A save copied with the PS4's \"Copy to USB\" is an encrypted image "
+                 "(sdimg_SAVEDATA00) and its sealed key (SAVEDATA00.bin). Opening one "
+                 "takes the console's own keys, which do not ship with Apollo: point "
+                 "this at a key file in pkg_pfs_tool's config.ini format (sdtool's "
+                 "keys.ini). Rescan the saves folder after choosing one.");
             ImGui::EndTabItem();
         }
 
@@ -5907,8 +6649,10 @@ static void draw_save_header() {
 
     // --- which file ---
     if (s.files.empty()) {
-        ImGui::TextWrapped("This save holds nothing but its own metadata - no data "
-                           "file to patch.");
+        ImGui::TextWrapped("%s", s.pfs
+            ? "Its files are inside the encrypted image, which has not been opened - "
+              "see the PS4 section below."
+            : "This save holds nothing but its own metadata - no data file to patch.");
         return;
     }
 
@@ -6044,6 +6788,7 @@ static void draw_patch_screen() {
 
     draw_psp_section();
     draw_ps3_section();
+    if (!g_advanced) draw_ps4_section();
 
     ImGui::Checkbox("Back up target (.bak) before patching", &g_app.backup);
 
@@ -6565,7 +7310,7 @@ static void print_open_state() {
     //
     if (!g_app.has_save) {
         printf("  icon        none\n");
-    } else if (!g_app.save.container) {
+    } else if (!g_app.save.container || g_app.save.pfs) {
         printf("  icon        %s\n", g_app.save.icon.empty() ? "none" : "yes");
     } else {
         printf("  icon        %s\n", describe_container_icon(g_app.save));
@@ -6584,6 +7329,14 @@ static void print_open_state() {
     if (g_app.ps3.found)
         printf("  PS3 layer   %s, key %s (%s)\n", g_app.ps3.listed.c_str(),
                g_app.ps3.have_key ? "found" : "MISSING", g_app.ps3.key_note.c_str());
+    if (g_app.has_save && g_app.save.pfs)
+        printf("  PS4 image   %s, content key version %u, %s%s\n",
+               base_name(g_app.save.path), g_app.save.pfs_key_ver,
+               !ps4_keys() ? "NO KEY FILE"
+               : !g_app.ps4pfs.found ? "not opened"
+               : g_app.ps4pfs.can_write.empty() ? "opened, can be written back"
+                                                : "opened, READ-ONLY - the key file has no ",
+               g_app.ps4pfs.found ? g_app.ps4pfs.can_write.c_str() : "");
     // The save's own reading, which the scan takes for every PS3 save. The
     // ps3_detect copy is a fallback for a target picked by hand, where there
     // is no scanned save behind it.
@@ -6596,7 +7349,7 @@ static void print_open_state() {
                    account_verdict(acct) > 0 ? "  (yours)"
                    : account_verdict(acct) < 0 ? "  (not yours)" : "");
     }
-    if (!g_app.psp.found && !g_app.ps3.found)
+    if (!g_app.psp.found && !g_app.ps3.found && !(g_app.has_save && g_app.save.pfs))
         printf("  no console encryption layer\n");
 }
 
@@ -6714,6 +7467,7 @@ static void default_window_size(int* w, int* h) {
 
 int main(int argc, char** argv) {
     apctl_set_log_sink(log_sink, &g_app);
+    apfs_set_log(ps4_log);
     init_patchdb();
 
     // Opened before the window exists: everything here only touches app state

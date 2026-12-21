@@ -117,7 +117,22 @@ set(PS2_SRCS
     core/ps2/ps2icon.c
     core/ps2/ps2render.c)
 
-add_library(apollo_engine STATIC ${ENGINE_SRCS} ${PSP_SRCS} ${PS3_SRCS} ${PS2_SRCS}
+# The PS4's own save data encryption: sdtool (github.com/bucanero/pfs-sdtool),
+# vendored, behind core/ps4/pfs_savedata.h. Deliberately NOT on the include
+# path -- apollo-lib has a keys.h of its own -- so it is included as
+# "ps4/pfs_savedata.h", and its files find each other by their own directory.
+set(PS4_SRCS
+    core/ps4/crypto.c
+    core/ps4/keys.c
+    core/ps4/sealedkey.c
+    core/ps4/pfs.c
+    core/ps4/util.c
+    core/ps4/pfs_savedata.c)
+# No entropy source of sdtool's own: only creating a container wants random
+# bytes, and the caller hands them in (apfs_set_random).
+set_source_files_properties(${PS4_SRCS} PROPERTIES COMPILE_DEFINITIONS SDTOOL_PLATFORM_RANDOM)
+
+add_library(apollo_engine STATIC ${ENGINE_SRCS} ${PSP_SRCS} ${PS3_SRCS} ${PS2_SRCS} ${PS4_SRCS}
                                  core/apollo_ctrl.c core/patchdb.c
                                  core/sfo.c core/saveinfo.c core/png.c
                                  core/psvcard.c core/shiftjis.c core/mcicon.c)
@@ -329,6 +344,15 @@ target_link_libraries(apollo_save_test PRIVATE apollo_engine)
 # a byte would otherwise surface as somebody's save failing to load.
 add_executable(apollo_psv_test core/test_psv.c)
 target_link_libraries(apollo_psv_test PRIVATE apollo_engine)
+
+# The PS4's encrypted save containers. With no arguments it needs nothing: it
+# makes throwaway keys, builds containers with them (key versions 1, 3 and 9),
+# and checks that opening, reading, replacing (same size, grown, shrunk) and
+# rebuilding all agree with sdtool's own verifier. `--corpus DIR KEYS` walks a
+# tree of real sdimg_/.bin pairs with a real key file and checks that every
+# one opens, verifies, and rebuilds unchanged to itself byte for byte.
+add_executable(apollo_ps4_test core/test_ps4.c)
+target_link_libraries(apollo_ps4_test PRIVATE apollo_engine)
 
 # ---------------------------------------------------------------------------
 # Front-ends.

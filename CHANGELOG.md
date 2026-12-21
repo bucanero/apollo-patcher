@@ -6,6 +6,22 @@ patch data its own in [apollo-patches](https://github.com/bucanero/apollo-patche
 
 This file follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## Unreleased
+
+### Added
+
+- **Encrypted PS4 saves**, as the system menu's *Copy to USB* writes them: an
+  image (`sdimg_SAVEDATA00`) and its sealed key (`SAVEDATA00.bin`). The desktop
+  app lists them, opens them, patches the file inside, and puts it back —
+  re-signing every hash above it and re-encrypting the image, with the sealed
+  key left valid. **Sign to your account** works on them too. Needs the PS4's
+  own keys, which do not ship: Settings ▸ PS4 ▸ Key file takes one in
+  pkg_pfs_tool's `config.ini` format. Without one, encrypted saves are still
+  listed, and the patcher screen says what is missing. The format work is
+  [sdtool](https://github.com/bucanero/pfs-sdtool)'s, vendored in `core/ps4/`.
+- `apollo_ps4_test`, run in CI: self-contained checks on throwaway keys and
+  containers, plus `--corpus` and `--patch` modes for real saves.
+
 ## 2.5.0 — 2026-10-10
 
 The first release of this repository. The desktop GUI was split out of

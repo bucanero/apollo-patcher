@@ -16,6 +16,7 @@ itself the first half of the identification:
 | `<save>/PARAM.SFO`, with `SAVEDATA_PARAMS` | PSP | yes, per-title game key |
 | `<save>/PARAM.SFO`, without | PS3 | yes, `PARAM.PFD` |
 | `<save>/sce_sys/param.sfo`, with `TITLE_ID` | PS4 | no |
+| `sdimg_<name>` beside a 96-byte `<name>.bin` | PS4 | yes, the whole image |
 | `<save>/sce_sys/param.sfo`, without | Vita | no |
 
 **PS1 and PS2 are neither a folder nor an SFO.** Those consoles kept saves in
@@ -213,6 +214,122 @@ re-wrap runs even when a code failed, because the alternative is leaving the
 user with something the console cannot read and no obvious way back.
 
 The crypto itself is `core/psp/` and `core/ps3/`, described above.
+
+## PS4 — the encrypted save image
+
+A PS4 save that came off the console through the system menu's **Copy to
+USB** is not a folder. It is two files, filed under
+`PS4/SAVEDATA/<user>/<title ID>/`:
+
+```
+sdimg_autosave (12,582,912 bytes)   a PFS filesystem image, AES-XTS throughout
+  └─ sce_sys/param.sfo, account.dat, ...  what apollo-ps4 would have decrypted
+autosave.bin (96 bytes)             the sealed key: the image's master key,
+                                    encrypted and signed with the console's
+```
+
+So it is the `.PSV` problem and the PSP/PS3 problem at once: a container
+holding the files a patch addresses, *and* a cipher over all of it. Patching
+one means opening the image, lifting one file out, patching that, putting it
+back, re-signing every hash above it and re-encrypting the image.
+
+The work is [sdtool](https://github.com/bucanero/pfs-sdtool)'s, vendored in
+`core/ps4/` with as few changes as possible so a later sync is a diff rather
+than a port. `core/ps4/pfs_savedata.h` (`apfs_`) is the face the front-ends
+see, in the style of the other two layers. What was added to sdtool:
+
+- **Per-file buffer calls** — list, read one file, replace one file's contents
+  — where sdtool's own commands extract to and repack from a directory. A
+  replace takes blocks from, or returns them to, the free space exactly as
+  sdtool's repack does for a changed file.
+- **Lazy decryption**: a block is decrypted the first time something reads it.
+  Reading `param.sfo` out of an image during a scan costs a handful of blocks
+  instead of the whole image; a rebuild decrypts the rest first.
+- **A log sink** in place of stdout/stderr, and a key-file parser over a buffer.
+- **`pfs_names.h`**, which renames sdtool's helpers at the preprocessor
+  (`info()`, `err()`, `read_file()`, `hmac_sha256()` → `sdt_*`). A program can
+  afford names like those; a library linked beside libapollo and a C runtime
+  whose BSD and glibc flavours already define `err()` and `warn()` cannot.
+
+### The keys
+
+Nothing here works without the PS4's own keys, and none ship: they are read
+from a file the person supplies, in the `config.ini` format of flatz's
+pkg_pfs_tool. The desktop app takes its path in Settings; nothing else about
+the keys is stored.
+
+| key | for |
+|---|---|
+| `sealed_key_enc_key_N`, `sealed_key_sign_key_N` | opening the sealed key, revision N |
+| `sd_content_key_V` | decrypting an image of key version V |
+| `sd_auth_code_key` | rewriting the auth code (V ≥ 2) |
+| `sd_hdr_sig_key` | re-signing the header (V > 2) |
+
+Reading needs the first two rows; writing back needs all four that apply.
+`apfs_need_keys()` answers before anything starts, which is what lets the app
+refuse Apply up front — naming the missing key — rather than run every code
+and then fail to put the result back.
+
+**Nothing decrypted is trusted until an HMAC says so.** The sealed key carries
+an HMAC under the signing key, and the image header an HMAC under the keys
+derived from it, so the wrong key file is an error at open — never a buffer of
+noise that looks like a save. Every block pointer and directory entry is
+bounds-checked against the image, and a directory entry whose name holds a
+path separator is refused, since the desktop app writes those names to disk.
+
+### What a rebuild changes
+
+Only what the new contents need: the file's own blocks, the block bitmap and
+block address table, every block digest above them, the header hash, the auth
+code's two hash slots (its IV and copy counter are kept), the bottom signature
+and the plaintext backup header. **The sealed key is untouched and stays
+valid**, so the `.bin` beside the image is never rewritten.
+
+Rebuilding with nothing changed gives back the original image byte for byte.
+Changing a file and changing it back within one session does too. Changing it,
+rebuilding, and changing it back in a second session does not, and should not:
+the console keeps its backup header one commit behind the primary, and any
+rebuild that changes the header brings the backup up to date.
+
+### Measured on real saves
+
+`apollo_ps4_test --corpus` over 26 console saves from three games (Borderlands
+and Borderlands 3, both regions, and Diablo III; content key versions 5 and 6,
+sealed key revisions 6 and 7). The synthetic containers the self-contained
+checks build cover versions 1, 3 and 9:
+
+| | |
+|---|---|
+| open with the right keys | 26 |
+| pass sdtool's verifier as they arrived | 25 — the other carries a stale auth code from whatever tool last touched it, which sdtool's own `verify` reports too |
+| rebuild unchanged, byte for byte | 26 |
+| patch the largest file, rebuild, reopen, read back, verify | 26 |
+| patch and revert in one session, byte for byte | 26 |
+
+`--patch` then runs the desktop app's whole chain with the real engine: the
+Diablo III save's `account.dat` lifted out, the database's *Decrypt* code
+applied, put back, the image rebuilt — and the result reopens with the
+original sealed key, carries the patched bytes, leaves the other eight files
+alone, and passes sdtool's `verify` run separately.
+
+### In the desktop app
+
+The scan finds a pair by its sealed key — a `.bin` of exactly 96 bytes is
+cheap to spot without reading every file on the card — and recognises both
+halves by content: `pfsSKKey`, and the PFS magic in the image's plaintext
+block 0. That needs no keys, so a save is listed whether or not it can be
+opened; the folder above it names the title ID. With keys, the scan looks
+inside (lazily, up to 256 MB) for `param.sfo`'s name and account, the file
+list and the icon. A save the scan could not look inside is looked inside when
+it is opened, and the list's entry is brought up to date.
+
+From there it is the `.PSV`'s flow. Choosing a file extracts it to a scratch
+folder under the cache, one per image; Apply backs up the image, runs the
+codes, and puts the file back. **Sign to your account** rewrites `param.sfo`
+inside the image the same way.
+
+The web front-end does not handle these yet: it would need the person to hand
+a key file to the page, which is a question of its own.
 
 ## PS1 and PS2 — the `.PSV` container
 
@@ -540,8 +657,8 @@ there the bytes are only offered for download, and the save has not changed
 until you save them.
 
 That panel is the whole of the web front-end's involvement. It handles one
-file at a time and only for PSP and PS3 — the two consoles with an encryption
-layer worth a panel — so there is no PS4 or Vita side of it to extend.
+file at a time and only for PSP and PS3, so there is no PS4 or Vita side of it
+to extend.
 
 ## Where this belongs
 

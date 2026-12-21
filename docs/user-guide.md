@@ -18,6 +18,7 @@ way it does, or you are working on the code, start at
 - [The patcher screen](#the-patcher-screen)
 - [PSP and PS3: the console's own encryption](#psp-and-ps3-the-consoles-own-encryption)
 - [PS1 and PS2: saves in a .PSV container](#ps1-and-ps2-saves-in-a-psv-container)
+- [PS4: encrypted saves copied to USB](#ps4-encrypted-saves-copied-to-usb)
 - [Settings](#settings)
 - [Moving a save to another console or account](#moving-a-save-to-another-console-or-account)
 - [Driving files by hand](#driving-files-by-hand)
@@ -39,10 +40,12 @@ being clear about:
 - The file that gets modified is the **target** — one file inside the save,
   named at the top of the patcher screen. Nothing else in the folder is touched.
 - A **backup is written first**, to `<target>.bak`, unless you turn that off in
-  Settings. For a PS1 or PS2 save the backup is of the whole `.PSV` container.
+  Settings. For a PS1 or PS2 save the backup is of the whole `.PSV` container,
+  and for an encrypted PS4 save it is of the whole save image.
 - For a PSP or PS3 save, the console's own encryption is taken off before the
   codes run and put back afterwards. The file you end up with is one the
-  console can still read.
+  console can still read. An encrypted PS4 save is handled the same way, given
+  the console's keys.
 - **Nothing leaves your machine.** There is no network access at all — the
   patch database, the game-key databases and the game-name catalogue are all
   bundled in the download.
@@ -55,15 +58,18 @@ being clear about:
 | **PS2** | inside a `.PSV` | yes | rendered, animated | none |
 | **PSP** | yes | yes | yes | handled for you |
 | **PS3** | yes | yes | yes | handled for you |
-| **PS4** | yes | yes | yes | none — these are already decrypted |
+| **PS4** | yes | yes | yes | decrypted saves need nothing; encrypted ones need a key file² |
 | **Vita** | yes | yes | yes | none |
 
 ¹ With one restriction: a PS1 save cannot change size. See
 [PS1 and PS2](#ps1-and-ps2-saves-in-a-psv-container).
 
+² The PS4's own keys, which do not come with the app. See
+[PS4: encrypted saves](#ps4-encrypted-saves-copied-to-usb).
+
 The app does **not** get saves off a console for you, and it cannot decrypt a
-PS4 or Vita save that is still in the console's own format — those arrive
-already decrypted by the console-side Apollo app. See
+Vita save that is still in the console's own format — those arrive already
+decrypted by the console-side Apollo app. See
 [Where saves come from](#where-saves-come-from).
 
 ---
@@ -165,7 +171,9 @@ which file the console's metadata says is the save.*
 
 For four of the six consoles a save is a **folder** with the console's metadata
 file inside it. For PS1 and PS2 it is a **single `.PSV` file**, because those
-consoles kept saves in memory-card blocks and never wrote files at all.
+consoles kept saves in memory-card blocks and never wrote files at all. A PS4
+save still in the console's encryption is a **pair of files**, an image and
+its key: see [PS4: encrypted saves](#ps4-encrypted-saves-copied-to-usb).
 
 You do not have to know which is which — the scan looks for both.
 
@@ -394,6 +402,60 @@ hand and re-signing all work for every save regardless.
 
 ---
 
+## PS4: encrypted saves copied to USB
+
+A save copied off a PS4 with the system menu's **Copy to USB** is not a folder
+of files. It is two files per save, filed under
+`PS4/SAVEDATA/<user>/<title ID>/`:
+
+| | |
+|---|---|
+| `sdimg_SAVEDATA00` | the save itself: a whole filesystem image, encrypted |
+| `SAVEDATA00.bin` | the 96-byte **sealed key** that opens it |
+
+The files a patch addresses are inside the image. The app opens it, lifts the
+file out, patches it, puts it back, re-signs every hash above it and
+re-encrypts the image. **The sealed key is not touched** — it stays valid for
+the new image, so copy both back to the USB stick and import them as they are.
+
+### You need the PS4's keys
+
+Opening one takes the console's own keys, and **none ship with the app**.
+Point **Settings ▸ PS4 ▸ Key file** at a file in the `config.ini` format of
+flatz's pkg_pfs_tool (sdtool's `keys.ini`); unknown names in it are ignored,
+so a full pkg_pfs_tool file works as is. Then press **Rescan**.
+
+Without one, encrypted saves are **still listed** — named from their title-ID
+folder when there is one, marked *encrypted - needs PS4 keys* — so you can see
+they are there. The patcher screen's **PS4 encrypted save** section says what
+is missing.
+
+Reading a save takes the sealed-key and content keys for its versions.
+Writing one back also takes `sd_auth_code_key` and `sd_hdr_sig_key`; a key
+file without them can open a save but **Apply is refused before any code
+runs**, with the missing key named, rather than leaving your changes stranded.
+
+### The controls
+
+- **The checkbox** — *put the patched file back into the encrypted save after
+  patching* — is on by default. Untick it to patch the extracted copy only.
+- **Write back now** puts the file back as it is — after editing it in the hex
+  editor, say — without running any codes.
+- **Sign to your account** (in the save header) works on encrypted saves too:
+  it rewrites `param.sfo` inside the image.
+
+### What it cannot do
+
+- **Grow the image.** A file can grow only into space the save already has
+  free; a code that needs more is refused with that reason.
+- **Rewrite a compressed file.** Some saves hold PFSC-compressed files. They
+  can be read, but not put back.
+- **Large saves are looked inside at open, not during the scan.** Above
+  256 MB the list shows the save by its folder only; opening it reads the
+  rest.
+
+---
+
 ## Settings
 
 Open it with **File ▸ Settings…** — everything in it is optional, and every
@@ -469,6 +531,13 @@ set first.
 
 Together with the account these are exactly what apollo-ps4 writes when it
 re-signs a save on the console itself.
+
+- **Key file** — the PS4's keys, for saves still in the console's encryption.
+  Unlike everything else here it changes what can be **read**: see
+  [PS4: encrypted saves](#ps4-encrypted-saves-copied-to-usb). Chosen with
+  **Choose...** and kept as a path; the keys stay in your own file.
+  **Forget** stops using it. `$APOLLO_PS4_KEYS` stands in when none is set,
+  which is how `--scan` and `--open` can be given one.
 
 Every hex field is all-or-nothing: a half-typed value is not "no value", it is
 one that would bind a save to the wrong machine, so **Save** stays disabled
@@ -703,9 +772,11 @@ console:
 | Vita | [apollo-vita](https://github.com/bucanero/apollo-vita) |
 | PS1, PS2 | [apollo-ps2](https://github.com/bucanero/apollo-ps2), running on the console itself. Also exported as `.PSV` by a PS3, or by [ps2vmc-tool](https://github.com/bucanero/ps2vmc-tool) from a virtual memory card |
 
-PS4 and Vita saves must be **decrypted by the console-side app** before this
-one can do anything useful with them. PSP and PS3 saves can come across raw —
-this app takes the console's layer off itself.
+Vita saves must be **decrypted by the console-side app** before this one can
+do anything useful with them. PS4 saves can come across either way: decrypted
+by apollo-ps4, or as the encrypted pair **Copy to USB** writes, given the
+console's keys. PSP and PS3 saves can come across raw — this app takes the
+console's layer off itself.
 
 ---
 
